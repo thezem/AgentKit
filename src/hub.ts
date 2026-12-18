@@ -49,12 +49,16 @@ export interface HubServerConfig {
   load: HubLoad
   /** Where it came from: you, or an import from a CLI config. */
   source?: 'user' | 'claude' | 'codex' | 'opencode'
+  /** Tools of this server the user switched off: never listed to providers or scripts, and calls are refused. */
+  disabledTools?: string[]
 }
 
 export interface HubTool {
   name: string
   description?: string
   inputSchema: Record<string, unknown>
+  /** MCP tool annotations (`readOnlyHint`: Codex read-only and Claude plan mode run the tool without asking). */
+  annotations?: Record<string, unknown>
 }
 
 export interface HubServerState extends HubServerConfig {
@@ -81,6 +85,10 @@ export interface NativeTool {
   description: string
   /** JSON Schema for the arguments. Default: no arguments. */
   inputSchema?: Record<string, unknown>
+  /** True when the tool changes nothing the user cares about: advertised as `readOnlyHint`, so read-only / plan sessions may call it. */
+  readOnly?: boolean
+  /** Only list the tool for the sessions this returns true for (local patch; calls from other sessions still run). */
+  visible?(sessionKey: string | null): boolean
   /**
    * Return a string, any JSON value, nothing, or a `toolResult.*` value (image, error, several parts).
    * Throwing is reported to the model as an error result.
@@ -226,7 +234,7 @@ class Upstream {
     let cursor: string | undefined
     do {
       const page = await client.listTools(cursor ? { cursor } : undefined)
-      for (const tool of page.tools) tools.push({ name: tool.name, description: tool.description, inputSchema: tool.inputSchema as Record<string, unknown> })
+      for (const tool of page.tools) tools.push({ name: tool.name, description: tool.description, inputSchema: tool.inputSchema as Record<string, unknown>, ...(tool.annotations ? { annotations: tool.annotations as Record<string, unknown> } : {}) })
       cursor = page.nextCursor
     } while (cursor)
     return tools
@@ -270,6 +278,13 @@ class Upstream {
 
 // ------------------------------------------------------------------ hub
 
+/** MCP requires a tool's inputSchema to be type "object"; one that isn't (e.g. a top-level anyOf) makes clients reject the
+ *  whole tools/list, so every tool of that server disappears. Force it. */
+function objectSchema(s: Record<string, unknown> | undefined): Record<string, unknown> {
+  if (!s) return { type: 'object', properties: {} }
+  return s.type === 'object' ? s : { type: 'object', ...s }
+}
+
 export class ToolHub {
   private readonly file: string | null
   private readonly configs = new Map<string, HubServerConfig>()
@@ -281,6 +296,13 @@ export class ToolHub {
   private starting: Promise<void> | null = null
   private port = 0
   private readonly bindings = new Map<string, Binding>()
+  /**
+   * Who is really calling, from the call's MCP `_meta` (OpenCode sends `ai.opencode/sessionID`). OpenCode registers a
+   * hub URL once per folder on its shared server, so the URL's binding is whichever session registered it first;
+   * return the calling session's key to override it.
+   */
+  resultFooter?: (callerThread: string | null, ms: number) => string | undefined
+  resolveCaller?: (meta: Record<string, unknown>) => string | null | undefined
 
   constructor(options: { file?: string } = {}) {
     this.file = options.file ?? null
@@ -343,11 +365,12 @@ export class ToolHub {
   }
 
   /** Turn on/off, switch On demand / Always, or replace the transport. Applies to threads started after this. */
-  async update(name: string, patch: { enabled?: boolean; load?: HubLoad; transport?: HubTransport }): Promise<HubServerState> {
+  async update(name: string, patch: { enabled?: boolean; load?: HubLoad; transport?: HubTransport; disabledTools?: string[] }): Promise<HubServerState> {
     const config = this.configs.get(name)
     if (!config) throw new Error(`no server named "${name}"`)
     if (patch.transport) validateTransport(patch.transport)
     const next: HubServerConfig = { ...config, ...patch }
+    if (next.disabledTools && !next.disabledTools.length) delete next.disabledTools
     this.configs.set(name, next)
     this.save()
     if (!this.natives.has(name)) {
@@ -396,6 +419,34 @@ export class ToolHub {
     const saved = this.configs.get(name)
     this.configs.set(name, { name, transport: { type: 'stdio', command: IN_PROCESS }, enabled: saved?.enabled ?? true, load: saved?.load ?? options.load ?? 'on-demand', source: 'user' })
     this.emitState(name)
+  }
+
+  /**
+   * Every tool of every enabled server (connecting on-demand upstreams, a slow or failed one is skipped after 5s).
+   * For scripts: `readOnly` comes from the tool's `readOnlyHint`.
+   */
+  async allTools(): Promise<Array<HubTool & { server: string; native: boolean; readOnly: boolean }>> {
+    const out: Array<HubTool & { server: string; native: boolean; readOnly: boolean }> = []
+    await Promise.all(
+      [...this.configs.values()]
+        .filter((c) => c.enabled && (!isPlaceholder(c) || this.natives.has(c.name)))
+        .map(async (c) => {
+          try {
+            const tools = await Promise.race([this.toolsWithAnnotations(c.name), new Promise<HubTool[]>((_, reject) => setTimeout(() => reject(new Error('timeout')), 5000).unref())])
+            for (const t of tools) if (!this.toolOff(c.name, t.name)) out.push({ ...t, server: c.name, native: this.natives.has(c.name), readOnly: t.annotations?.readOnlyHint === true })
+          } catch {}
+        }),
+    )
+    return out.sort((a, b) => a.server.localeCompare(b.server) || a.name.localeCompare(b.name))
+  }
+
+  /**
+   * Call one tool on behalf of a session, outside the provider's MCP connection (the app's script API).
+   * Native tools get the session in `ctx`. Which tools a caller may use is the caller's decision.
+   */
+  callAs(server: string, tool: string, args: Record<string, unknown>, context: { sessionKey: string; provider: ProviderId; cwd?: string | null }, signal?: AbortSignal): Promise<ToolResult> {
+    const binding: Binding = { sessionKey: context.sessionKey, provider: context.provider, cwd: context.cwd ?? null, calls: new Set() }
+    return this.callTool(server, tool, args, binding, signal)
   }
 
   /** True when at least one enabled server would be offered to a session. */
@@ -479,7 +530,9 @@ export class ToolHub {
     const name = raw ? decodeURIComponent(raw) : ''
     const config = this.configs.get(name)
     const binding = token ? this.bindings.get(token) : undefined
-    if (secret !== this.secret || !config || (token && !binding) || extra !== undefined) {
+    // A token whose session is gone still serves (the secret is checked): OpenCode keeps one hub URL per folder and
+    // outlives the session that registered it; the caller then comes from the call's _meta (resolveCaller).
+    if (secret !== this.secret || !config || extra !== undefined) {
       res.writeHead(404).end()
       return
     }
@@ -496,13 +549,18 @@ export class ToolHub {
       }
       // Stateless: one MCP server object per request, so any number of sessions can share a URL.
       const server = new Server({ name, version: '0.2.0' }, { capabilities: { tools: {} } })
-      server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: await this.toolsOf(name) }))
+      server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: await this.toolsOf(name, binding?.sessionKey ?? null) }))
       // The CLI hanging up mid-call (its own abort) cancels the native call too.
       const dropped = new AbortController()
       res.on('close', () => {
         if (!res.writableFinished) dropped.abort(new Error('the caller dropped the request'))
       })
-      server.setRequestHandler(CallToolRequestSchema, async (request) => this.callTool(name, request.params.name, (request.params.arguments ?? {}) as Record<string, unknown>, binding, dropped.signal))
+      server.setRequestHandler(CallToolRequestSchema, async (request) => {
+        const meta = (request.params as { _meta?: Record<string, unknown> })._meta
+        const caller = meta && this.resolveCaller?.(meta)
+        const who: Binding | undefined = caller && caller !== binding?.sessionKey ? { sessionKey: caller, provider: binding?.provider ?? ('opencode' as ProviderId), cwd: binding?.cwd ?? null, calls: binding?.calls ?? new Set() } : binding
+        return this.callTool(name, request.params.name, (request.params.arguments ?? {}) as Record<string, unknown>, who, dropped.signal)
+      })
       const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true })
       res.on('close', () => {
         void transport.close()
@@ -516,17 +574,34 @@ export class ToolHub {
     }
   }
 
-  private async toolsOf(name: string): Promise<HubTool[]> {
-    const native = this.natives.get(name)
-    if (native) return native.map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema ?? { type: 'object', properties: {} } }))
+  private async toolsWithAnnotations(name: string): Promise<HubTool[]> {
+    if (this.natives.has(name)) return this.toolsOf(name)
     const up = this.upstream(this.configs.get(name)!)
     await up.connect()
     return up.tools
   }
 
+  private toolOff(server: string, tool: string): boolean {
+    return this.configs.get(server)?.disabledTools?.includes(tool) ?? false
+  }
+
+  private async toolsOf(name: string, sessionKey?: string | null): Promise<HubTool[]> {
+    const native = this.natives.get(name)
+    if (native) return native.filter((t) => !this.toolOff(name, t.name) && (sessionKey === undefined || !t.visible || t.visible(sessionKey))).map((t) => ({ name: t.name, description: t.description, inputSchema: objectSchema(t.inputSchema), ...(t.readOnly ? { annotations: { readOnlyHint: true } } : {}) }))
+    const up = this.upstream(this.configs.get(name)!)
+    await up.connect()
+    // Upstream annotations are kept for allTools() (scripts); providers see the tools as before.
+    return up.tools.filter((t) => !this.toolOff(name, t.name)).map(({ annotations: _kept, ...tool }) => tool)
+  }
+
   private async callTool(server: string, tool: string, args: Record<string, unknown>, binding?: Binding, dropped?: AbortSignal): Promise<any> {
     const t0 = Date.now()
+    const withFooter = (result: any) => {
+      const footer = this.resultFooter?.(binding?.sessionKey ?? null, Date.now() - t0)
+      return footer ? { ...result, content: [...(result.content ?? []), { type: 'text', text: footer }] } : result
+    }
     try {
+      if (this.toolOff(server, tool)) throw new Error(`the user turned off ${server}.${tool}`)
       const native = this.natives.get(server)
       let result: any
       if (native) {
@@ -537,10 +612,10 @@ export class ToolHub {
         result = await this.upstream(this.configs.get(server)!).call(tool, args)
       }
       this.emit({ type: 'call', server, tool, ok: !result?.isError, ms: Date.now() - t0 })
-      return result
+      return withFooter(result)
     } catch (error) {
       this.emit({ type: 'call', server, tool, ok: false, ms: Date.now() - t0, error: message(error) })
-      return { content: [{ type: 'text', text: `Error: ${message(error)}` }], isError: true }
+      return withFooter({ content: [{ type: 'text', text: `Error: ${message(error)}` }], isError: true })
     }
   }
 

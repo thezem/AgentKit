@@ -132,6 +132,11 @@ export class AgentSession {
   private running: Live | null = null
   private state: Transcript = emptyTranscript()
   private draining = false
+  /** Per-submission setup and cleanup, inside the queue so temporary settings never leak to the next turn. */
+  beforeSubmission?: (record: SubmissionRecord) => Promise<void | (() => Promise<void>)>
+  /** Last word on a prompt right before its turn starts (not steers), e.g. to attach instructions that changed while it
+   *  waited in the queue. The saved submission keeps the original. */
+  beforeRun?: (prompt: PromptInput) => PromptInput
   private compacting = false
   private goalStarting = false
   private heldGoal: Goal | null = null
@@ -545,7 +550,11 @@ export class AgentSession {
         // Intent: saved before the provider sees the prompt.
         this.save(live, { status: 'running', handle: this.inner.describePersistence() })
         try {
-          this.settleFromResult(live, await this.inner.run(live.wire, live.options))
+          const restore = await this.beforeSubmission?.(live.record)
+          let result: RunResult
+          try { result = await this.inner.run(this.beforeRun ? this.beforeRun(live.wire) : live.wire, live.options) }
+          finally { await restore?.() }
+          this.settleFromResult(live, result)
         } catch (error) {
           this.settle(live, { status: 'failed', error: error instanceof Error ? error.message : String(error) }, error)
         } finally {
@@ -910,9 +919,9 @@ export function storedSubmission(record: SubmissionRecord, store: AgentStore): S
   }
 }
 
+/** One path segment, no traversal. */
 const IMAGE_EXT: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp', 'image/svg+xml': 'svg' }
 
-/** One path segment, no traversal. */
 function safeSegment(value: string): string {
   return value.replace(/[\/\\\0]/g, '_').replace(/^\.+/, '_').slice(0, 120)
 }

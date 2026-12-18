@@ -1,7 +1,8 @@
 import { mkdirSync } from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { isTerminalEvent, type AgentEvent, type AttachmentRef, type PersistenceHandle, type PromptInput, type ProviderId, type RunResult } from '../capsules/shared/contract.ts'
+import { isTerminalEvent, type AgentEvent, type AttachmentRef, type PersistenceHandle, type PromptInput, type ProviderId, type RunResult, type TimelineItem } from '../capsules/shared/contract.ts'
+import { appendTimeline } from '../capsules/shared/timeline.ts'
 import { emptyTranscript, reduceTranscript, type Transcript } from './transcript.ts'
 
 /**
@@ -85,6 +86,11 @@ export function sqliteStore(file: string): AgentStore {
       id TEXT PRIMARY KEY, session_key TEXT NOT NULL, status TEXT NOT NULL, owner INTEGER, data TEXT NOT NULL, created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS submissions_by_session ON submissions(session_key, created_at);
+    -- Covering indexes for metadata reads (Vanta patch). owner / created_at / updated_at sit after the multi-MB snapshot
+    -- column, and reading a column past it walks the snapshot's overflow pages: a lookup cost ~7ms on a big thread and
+    -- the thread list ~200-400ms (it blocked the whole server). Read from these, the table rows are never touched.
+    CREATE INDEX IF NOT EXISTS sessions_by_key ON sessions(key, provider, handle, meta, owner, created_at, updated_at);
+    CREATE INDEX IF NOT EXISTS sessions_list ON sessions(updated_at, key, provider, handle, meta, owner, created_at);
   `)
   const now = () => new Date().toISOString()
   const owner = process.pid
@@ -103,8 +109,10 @@ export function sqliteStore(file: string): AgentStore {
       `INSERT INTO sessions (key, provider, handle, meta, owner, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(key) DO UPDATE SET provider = excluded.provider, handle = excluded.handle, meta = excluded.meta, owner = excluded.owner, updated_at = excluded.updated_at`,
     ),
-    getSession: db.prepare('SELECT * FROM sessions WHERE key = ?'),
-    listSessions: db.prepare('SELECT * FROM sessions ORDER BY updated_at DESC'),
+    // Everything but the snapshot (a transcript, up to several MB a thread): listing and metadata lookups never need it.
+    getSession: db.prepare('SELECT key, provider, handle, meta, owner, created_at, updated_at FROM sessions INDEXED BY sessions_by_key WHERE key = ?'),
+    getSnapshot: db.prepare('SELECT snapshot, snapshot_seq FROM sessions WHERE key = ?'),
+    listSessions: db.prepare('SELECT key, provider, handle, meta, owner, created_at, updated_at FROM sessions INDEXED BY sessions_list ORDER BY updated_at DESC'),
     deleteSession: db.prepare('DELETE FROM sessions WHERE key = ?'),
     deleteEvents: db.prepare('DELETE FROM events WHERE session_key = ?'),
     deleteSubs: db.prepare('DELETE FROM submissions WHERE session_key = ?'),
@@ -177,7 +185,7 @@ export function sqliteStore(file: string): AgentStore {
       })
     },
     loadTranscript(key) {
-      const row = q.getSession.get(key) as any
+      const row = q.getSnapshot.get(key) as any
       if (!row) return emptyTranscript()
       let state: Transcript = row.snapshot ? { ...emptyTranscript(), ...JSON.parse(row.snapshot) } : emptyTranscript()
       for (const entry of q.eventsAfter.all(key, row.snapshot_seq) as any[]) state = reduceTranscript(state, JSON.parse(entry.event))
@@ -235,11 +243,14 @@ export function sqliteStore(file: string): AgentStore {
   /** A submission whose terminal event made it to disk before the crash is not "interrupted"; it finished. */
   function terminalFor(record: SubmissionRecord): Partial<SubmissionRecord> | null {
     if (!record.turnId) return null
+    const timeline: TimelineItem[] = []
     for (const entry of q.eventsAfter.all(record.sessionKey, 0) as any[]) {
       const event: AgentEvent = JSON.parse(entry.event)
+      if (event.type === 'timeline' && event.turnId === record.turnId) appendTimeline(timeline, event.item)
       if (isTerminalEvent(event) && event.turnId === record.turnId) {
         const status = event.type === 'turn_completed' ? 'completed' : event.type === 'turn_failed' ? 'failed' : 'canceled'
-        return { status, error: event.type === 'turn_failed' ? event.error : null }
+        const finalText = [...timeline].reverse().find(item => item.type === 'assistant_message')
+        return { status, error: event.type === 'turn_failed' ? event.error : null, result: { sessionId: record.handle?.sessionId ?? null, turnId: record.turnId, status, finalText: finalText?.type === 'assistant_message' ? finalText.text : '' } }
       }
     }
     return null

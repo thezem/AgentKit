@@ -19,9 +19,10 @@ import type {
   ProviderSession,
   SessionConfig,
   SessionSummary,
+  TimelineItem,
 } from '../shared/contract.ts'
 import { completeViaSession, findBinary, runCapture } from '../shared/runtime.ts'
-import { codexPlanUsage } from './internals/items.ts'
+import { codexPlanUsage, mapCodexItem } from './internals/items.ts'
 import { CodexRpc } from './internals/rpc.ts'
 import { CODEX_CAPABILITIES, CODEX_MODES, CodexSession, DEFAULT_CODEX_MODE, knownContextWindow, threadParams } from './internals/session.ts'
 
@@ -199,6 +200,13 @@ export function createCodexClient(config: CodexCapsuleConfig = {}): ProviderClie
             enabled: skill.enabled !== false,
           })),
         )
+      })
+    },
+
+    async readHistory(handle: PersistenceHandle): Promise<TimelineItem[]> {
+      return withRpc(handle.cwd, async (rpc) => {
+        const { thread } = await rpc.request('thread/read', { threadId: handle.sessionId, includeTurns: true })
+        return (thread.turns ?? []).flatMap((turn: any) => (turn.items ?? []).map((item: any) => mapCodexItem(item)).filter(Boolean) as TimelineItem[])
       })
     },
 

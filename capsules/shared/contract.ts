@@ -187,6 +187,9 @@ export interface Usage {
   totalCostUsd?: number
   contextWindowMaxTokens?: number
   contextWindowUsedTokens?: number
+  /** This turn so far, every model call summed (cached reads included; subagents included where the provider shows them). */
+  turnInputTokens?: number
+  turnOutputTokens?: number
 }
 
 export type GoalStatus = 'active' | 'paused' | 'complete' | 'limited' | 'blocked'
@@ -249,7 +252,12 @@ export interface PlanUsage {
 
 export interface CompleteOptions {
   model?: string
+  fast?: boolean
   thinkingOptionId?: string
+  /** Codex: replaces its own base prompt. */
+  baseInstructions?: string
+  mcp?: SessionConfig['mcp']
+  providerOptions?: Metadata
   systemPrompt?: string
   cwd?: string
   signal?: AbortSignal
@@ -336,6 +344,8 @@ export interface SessionConfig {
   /** Start in fast mode when the model supports it. */
   fast?: boolean
   /** Appended to the provider's own system prompt. */
+  /** Codex: replaces its own base prompt. */
+  baseInstructions?: string
   systemPrompt?: string
   mcpServers?: Record<string, McpServerConfig>
   /**
@@ -352,6 +362,8 @@ export interface SessionConfig {
   providerOptions?: Metadata
   /** false = do not leave a durable native session behind. */
   persist?: boolean
+  /** Prewritten turns the new session starts with as its own real history (OpenCode: session import). */
+  seedHistory?: { role: 'user' | 'assistant'; text: string; thinking?: string }[]
 }
 
 export interface PersistenceHandle {
@@ -466,6 +478,8 @@ export interface ProviderClient {
   resumeSession(handle: PersistenceHandle, overrides?: Partial<SessionConfig>): Promise<ProviderSession>
   listSessions?(options?: { cwd?: string; limit?: number; query?: string }): Promise<SessionSummary[]>
   archiveSession?(handle: PersistenceHandle): Promise<void>
+  /** A session's past conversation without resuming it (so it works while another app is the session's writer). */
+  readHistory?(handle: PersistenceHandle): Promise<TimelineItem[]>
   /** Plan / subscription rate-limit windows for the signed-in account. Gated by `capabilities.planUsage`. */
   planUsage?(): Promise<PlanUsage>
   /** One-shot, tool-less completion; nothing is persisted. Gated by `capabilities.complete`. */

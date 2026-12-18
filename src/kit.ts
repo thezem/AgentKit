@@ -11,6 +11,7 @@ import type {
   ProviderId,
   SessionConfig,
   SessionSummary,
+  TimelineItem,
 } from '../capsules/shared/contract.ts'
 import { AgentKitError, UnsupportedCapabilityError } from './errors.ts'
 import { modeForAccess, policies, type AccessLevel, type PermissionHandler } from './policy.ts'
@@ -219,6 +220,7 @@ export class AgentKit {
       providerOptions: options.providerOptions,
       persist: options.persist,
       readableDirs: [...(options.readableDirs ?? []), this.attachmentsDir],
+      ...(options.seedHistory?.length ? { seedHistory: options.seedHistory } : {}),
     }).catch((error) => {
       if (token) this.hub.release(token)
       throw error
@@ -423,6 +425,13 @@ export class AgentKit {
       .flat()
       .sort((a, b) => b.updatedAt.getTime() - a.updatedAt.getTime())
       .slice(0, options.limit ?? 100)
+  }
+
+  /** A native session's past conversation without resuming it. Throws when the provider can't read it that way. */
+  async readHistory(handle: PersistenceHandle): Promise<TimelineItem[]> {
+    const client = this.client(handle.provider)
+    if (!client.readHistory) throw new UnsupportedCapabilityError(client.provider, 'history')
+    return client.readHistory(handle)
   }
 
   async archive(handle: PersistenceHandle): Promise<void> {

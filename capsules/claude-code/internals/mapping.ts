@@ -33,8 +33,7 @@ export function toolStarted(block: Block): ToolCallItem {
   return { type: 'tool_call', callId: block.id, name: block.name, status: 'running', detail: deriveToolDetail(block.name, block.input) }
 }
 
-/** Tool arguments still streaming in: a row at once, then updates as the JSON grows (strings cut to their last 2000
- * characters, so frequent updates stay small). The complete call replaces it (same callId). */
+/** Tool arguments still streaming in: bounded summaries until the complete call arrives. */
 export function toolDraft(id: string, name: string, json: string): ToolCallItem {
   return { type: 'tool_call', callId: id, name, status: 'running', detail: deriveToolDetail(name, tail(parsePartialJson(json))), inputChars: json.length }
 }
@@ -59,7 +58,11 @@ export function parsePartialJson(text: string): Record<string, unknown> {
     }
   }
   const { inString, escaped, closers } = scan(text)
-  const closedString = inString ? (escaped ? text.slice(0, -1) : text) + '"' : text
+  let stringPrefix = escaped ? text.slice(0, -1) : text
+  // A chunk can end midway through a Unicode escape; retain the preceding string.
+  const unicode = /\\u[\da-f]{0,3}$/i.exec(stringPrefix)
+  if (inString && unicode && !scan(stringPrefix.slice(0, unicode.index)).escaped) stringPrefix = stringPrefix.slice(0, unicode.index)
+  const closedString = inString ? stringPrefix + '"' : text
   const direct = tryParse(closedString + closers)
   if (direct) return direct
   // Walk back (bounded) to a point right after a complete value and close from there.

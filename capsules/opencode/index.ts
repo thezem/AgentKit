@@ -11,7 +11,7 @@ import os from 'node:os'
 import type { CompleteOptions, CompleteResult, PersistenceHandle, ProviderCatalog, ProviderClient, SessionConfig, SessionSummary } from '../shared/contract.ts'
 import { completeViaSession, findBinary, runCapture } from '../shared/runtime.ts'
 import { startOpenCodeServer, type OpenCodeServer } from './internals/server.ts'
-import { modelRef, OPENCODE_CAPABILITIES, OpenCodeSession, waitForLocation } from './internals/session.ts'
+import { installMcp, modelRef, OPENCODE_CAPABILITIES, OpenCodeSession, waitForLocation } from './internals/session.ts'
 
 export interface OpenCodeCapsuleConfig {
   /** Path to the opencode binary. Default: `opencode` on PATH. */
@@ -162,6 +162,11 @@ export function createOpenCodeClient(config: OpenCodeCapsuleConfig = {}): Provid
     async createSession(session: SessionConfig) {
       const lease = await acquire(Object.keys(session.mcpServers ?? {}).length > 0 && !session.mcp?.shared)
       try {
+        // Hub tools before the session: a session takes its folder's MCP tools when it's created, and a server that was
+        // just added (reported "connected" at once) isn't ready for a moment. Created right away, the first thread in a
+        // new folder had none, every time; after 500ms it had them. 2s for margin, paid once per folder.
+        await waitForLocation(lease.client, { directory: session.cwd })
+        if (await installMcp(lease.client, session)) await new Promise((resolve) => setTimeout(resolve, 2000))
         const info = await lease.client.session.create({
           location: { directory: session.cwd },
           title: session.title,
@@ -170,6 +175,7 @@ export function createOpenCodeClient(config: OpenCodeCapsuleConfig = {}): Provid
           // Native passthrough, e.g. { permissions: [{ action: 'edit', resource: '*', effect: 'ask' }] }
           ...(session.providerOptions ?? {}),
         } as any)
+        if (session.seedHistory?.length) return await attach(lease, await seedSession(lease.client, info, session), session)
         return await attach(lease, info, session)
       } catch (error) {
         await lease.release()
@@ -214,4 +220,29 @@ export function createOpenCodeClient(config: OpenCodeCapsuleConfig = {}): Provid
       dedicated.clear()
     },
   }
+}
+
+/**
+ * A session that starts with prewritten turns as its own real history: export the fresh (empty) session for a valid
+ * info, import a copy under a new id with the turns as user / assistant messages, then delete the empty one.
+ * OpenCode's `experimental.session.import`; the model treats imported turns as its own past replies.
+ */
+async function seedSession(client: any, info: any, session: SessionConfig): Promise<any> {
+  const exported = (await client.session.export({ sessionID: info.id })) as any
+  const base = exported?.info ?? exported?.data?.info ?? info
+  const now = Date.now()
+  const rand = () => Math.random().toString(36).slice(2, 10)
+  const newId = (prefix: string) => `${prefix}_${now.toString(16)}${rand()}${rand()}`.slice(0, 30)
+  const zero = { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } }
+  const model = session.model ? { id: session.model.split('/').slice(1).join('/'), providerID: session.model.split('/')[0] } : base.model
+  const messages = session.seedHistory!.map((turn, i) => {
+    const time = now + i
+    return turn.role === 'user'
+      ? { id: newId('msg'), type: 'user', time: { created: time }, text: turn.text }
+      : { id: newId('msg'), type: 'assistant', time: { created: time, completed: time }, agent: session.modeId ?? 'build', model, content: [...(turn.thinking?.trim() ? [{ type: 'reasoning', text: turn.thinking, native: { reasoningField: 'reasoning_content' }, time: { created: time, completed: time } }] : []), { type: 'text', text: turn.text }], finish: 'stop', cost: 0, tokens: zero }
+  })
+  messages.push({ id: newId('msg'), type: 'idle', time: { created: now + messages.length }, outcome: 'succeeded' } as any)
+  const imported = (await client.session.import({ info: { ...base, id: newId('ses'), cost: 0, tokens: zero, time: { created: now, updated: now } }, messages, location: { directory: session.cwd } })) as any
+  await client.session.remove({ sessionID: info.id }).catch(() => undefined)
+  return imported?.data ?? imported
 }

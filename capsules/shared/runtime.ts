@@ -261,22 +261,30 @@ export async function completeViaSession(
   extra: Partial<SessionConfig>,
   cleanup?: (session: ProviderSession) => Promise<void>,
 ): Promise<CompleteResult> {
+  options.signal?.throwIfAborted()
   const session = await create({
     cwd: options.cwd ?? process.cwd(),
     persist: false,
     ...(options.model ? { model: options.model } : {}),
+    ...(options.fast !== undefined ? { fast: options.fast } : {}),
     ...(options.thinkingOptionId ? { thinkingOptionId: options.thinkingOptionId } : {}),
     ...(options.systemPrompt ? { systemPrompt: options.systemPrompt } : {}),
+    ...(options.baseInstructions ? { baseInstructions: options.baseInstructions } : {}),
+    ...(options.mcp ? { mcp: options.mcp } : {}),
+    ...(options.providerOptions ? { providerOptions: options.providerOptions } : {}),
     ...extra,
   })
   let denied: string | null = null
   const off = session.subscribe((event) => {
+    // An abort can arrive while a provider is still starting its turn. Interrupt again once it exists.
+    if (event.type === 'turn_started' && options.signal?.aborted) void session.interrupt().catch(() => undefined)
     if (event.type === 'permission_requested') denied ??= event.request.name
     if (event.type === 'permission_requested') void session.respondToPermission(event.request.id, { behavior: 'deny', message: 'one-shot completion: tools are not available' }).catch(() => undefined)
   })
   const onAbort = () => void session.interrupt().catch(() => undefined)
   options.signal?.addEventListener('abort', onAbort, { once: true })
   try {
+    options.signal?.throwIfAborted()
     const result = await session.run(prompt)
     if (result.status !== 'completed') {
       const why = denied ? `the model tried to use a tool (${denied}), which complete() does not allow` : (result.error ?? result.status)

@@ -117,6 +117,7 @@ export function threadParams(config: SessionConfig, modeId: string): Record<stri
     approvalPolicy: preset.approvalPolicy,
     sandbox: preset.sandbox,
     ...(config.model ? { model: config.model } : {}),
+    ...(config.baseInstructions ? { baseInstructions: config.baseInstructions } : {}),
     ...(config.systemPrompt ? { developerInstructions: config.systemPrompt } : {}),
     ...(Object.keys(inner).length ? { config: inner } : {}),
     ...(config.persist === false ? { ephemeral: true } : {}),
@@ -337,6 +338,8 @@ export class CodexSession implements ProviderSession {
     this.announced.add(turnId)
     this.activeTurnId = turnId
     this.turnDone.set(turnId, deferred<void>())
+    // Codex reports running totals for the thread: this turn = totals now − totals at its start.
+    this.turnBase = this.lastUsage?.inputTokens != null ? { input: this.lastUsage.inputTokens, output: this.lastUsage.outputTokens ?? 0 } : null
     this.events.emit({ type: 'turn_started', provider: 'codex', turnId })
   }
 
@@ -421,6 +424,14 @@ export class CodexSession implements ProviderSession {
         return
       case 'thread/tokenUsage/updated':
         this.lastUsage = usageFromCodex(params.tokenUsage)
+        {
+          const total = params.tokenUsage?.total ?? {}
+          const last = params.tokenUsage?.last ?? {}
+          // No totals from before this turn (a fresh or reopened session): this is its first call.
+          this.turnBase ??= { input: (total.inputTokens ?? 0) - (last.inputTokens ?? 0), output: (total.outputTokens ?? 0) - (last.outputTokens ?? 0) }
+          this.lastUsage.turnInputTokens = Math.max(0, (total.inputTokens ?? 0) - this.turnBase.input)
+          this.lastUsage.turnOutputTokens = Math.max(0, (total.outputTokens ?? 0) - this.turnBase.output)
+        }
         if (this.model && this.lastUsage.contextWindowMaxTokens) knownWindows.set(this.model, this.lastUsage.contextWindowMaxTokens)
         this.events.emit({ type: 'usage', provider: 'codex', usage: this.lastUsage, turnId })
         return
@@ -437,6 +448,7 @@ export class CodexSession implements ProviderSession {
     }
   }
   private lastUsage: ReturnType<typeof usageFromCodex> | undefined
+  private turnBase: { input: number; output: number } | null = null
 
   private onServerRequest(method: string, params: any): Promise<unknown> {
     if (params?.threadId && params.threadId !== this.threadId) return Promise.reject(new Error('unknown thread'))

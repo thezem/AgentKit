@@ -83,10 +83,10 @@ export interface ClaudeRuntimeOptions {
   flagSettings?: () => Record<string, unknown> | undefined
 }
 
+/** `lastMessageId`: the newest user message pushed into this turn (initial or steer). Only its `result` ends the turn. */
 /** How long interrupt() waits for the CLI to stop on its own before stopping the process. */
 const INTERRUPT_GRACE_MS = 10_000
 
-/** `lastMessageId`: the newest user message pushed into this turn (initial or steer). Only its `result` ends the turn. */
 type Turn = { id: string; done: ReturnType<typeof deferred<void>>; interrupted: boolean; schemaKey: string | null; lastMessageId: string }
 type GoalCommand = { done: ReturnType<typeof deferred<string>>; reply?: string }
 
@@ -144,6 +144,8 @@ export class ClaudeSession implements ProviderSession {
   private goalCommand: GoalCommand | null = null
   private goalAck: ReturnType<typeof deferred<void>> | null = null
   private clearingGoal: Promise<void> | null = null
+  /** This turn's model calls by message id (Claude repeats one response's usage on each of its parts: count it once). */
+  private turnCalls = new Map<string, { input: number; output: number }>()
   private streamedText = false
   /** Tool calls whose arguments are still streaming in, by content block index. */
   private drafts = new Map<number, { id: string; name: string; json: string; sent: number }>()
@@ -269,6 +271,7 @@ export class ClaudeSession implements ProviderSession {
     const turnId = randomUUID()
     const messageId = options?.clientMessageId && isUuid(options.clientMessageId) ? options.clientMessageId : randomUUID()
     this.turn = { id: turnId, done: deferred<void>(), interrupted: false, schemaKey: this.querySchemaKey, lastMessageId: messageId }
+    this.turnCalls.clear()
     this.streamedText = false
     this.events.emit({ type: 'turn_started', provider: 'claude', turnId })
     this.timeline({ type: 'user_message', text: promptText(prompt), messageId, clientMessageId: options?.clientMessageId }, turnId)
@@ -479,7 +482,7 @@ export class ClaudeSession implements ProviderSession {
           this.streamedText = false
           this.drafts.clear()
         }
-        // A tool call shows the moment the model starts writing it, then about once a second while its arguments stream.
+        // Tool drafts update about once a second while their arguments stream.
         if (event?.type === 'content_block_start' && event.content_block?.type === 'tool_use') {
           const draft = { id: event.content_block.id, name: event.content_block.name, json: '', sent: Date.now() }
           this.drafts.set(event.index, draft)
@@ -506,6 +509,7 @@ export class ClaudeSession implements ProviderSession {
         return
       }
       case 'assistant': {
+        this.countCall(m)
         if (m.parent_tool_use_id) return
         for (const block of contentBlocks(m.message)) {
           if (block.type === 'text' && !this.streamedText && block.text) this.timeline({ type: 'assistant_message', text: block.text, messageId: m.uuid })
@@ -517,6 +521,13 @@ export class ClaudeSession implements ProviderSession {
           }
         }
         this.streamedText = false
+        // Context size after every model call (the result only comes at the end of the turn): lets a long turn be
+        // watched while it runs (Vanta's mid-turn lobotomy, the context ring).
+        const u = (m.message as any)?.usage
+        if (u && this.turn) {
+          const used = (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.output_tokens ?? 0)
+          if (used) this.events.emit({ type: 'usage', provider: 'claude', usage: { contextWindowUsedTokens: used }, turnId: this.turn.id })
+        }
         return
       }
       case 'user': {
@@ -741,6 +752,24 @@ export class ClaudeSession implements ProviderSession {
   }
 
   /** Claude's own accounting (same numbers as `/context`), so 1M-context variants report 1M. */
+  /** Sum this turn's real usage per model call, subagents included, and report it (exact, live; the result only comes at the end). */
+  private countCall(m: any): void {
+    const u = m.message?.usage
+    const id = m.message?.id
+    if (!u || !id || !this.turn) return
+    const input = (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0)
+    const prev = this.turnCalls.get(id)
+    // Parts of one response may carry a growing output count: keep the largest.
+    this.turnCalls.set(id, { input: Math.max(input, prev?.input ?? 0), output: Math.max(u.output_tokens ?? 0, prev?.output ?? 0) })
+    let turnInputTokens = 0
+    let turnOutputTokens = 0
+    for (const c of this.turnCalls.values()) {
+      turnInputTokens += c.input
+      turnOutputTokens += c.output
+    }
+    this.events.emit({ type: 'usage', provider: 'claude', usage: { turnInputTokens, turnOutputTokens }, turnId: this.turn.id })
+  }
+
   async contextWindow(): Promise<ContextWindow> {
     // Read from the query that is running (a structured-output turn has its own); only start one when there is none.
     if (!this.q) await this.ensureQuery(undefined)

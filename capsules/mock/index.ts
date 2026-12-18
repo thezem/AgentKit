@@ -7,6 +7,7 @@
  *   [ask]       ask a structured question
  *   [fail]      end the turn with turn_failed
  *   [slow]      stream slowly (good for testing interrupt)
+ *   [compact]   auto-compact halfway through the reply, mid-turn (like a long Claude run)
  * Anything else is echoed back word by word.
  */
 import { randomUUID } from 'node:crypto'
@@ -154,10 +155,14 @@ class MockSession implements ProviderSession {
         end({ type: 'turn_failed', provider: 'mock', turnId: turn.id, error: 'mock failure requested' })
         return
       }
-      const reply = options?.outputSchema !== undefined ? JSON.stringify({ ok: true }) : `echo: ${text.replace(/<skill-invoked name="([^"]*)"[^>]*>[\s\S]*?<\/skill-invoked>/g, '$$$1').replace(/\[(tool|ask|slow)\]/g, '').trim()}`
+      const reply = process.env.VANTA_SCHEDULE_TEST === '1' && text.includes('[mock-quiet]') ? '[quiet] Nothing needs attention.' : options?.outputSchema !== undefined ? JSON.stringify({ ok: true }) : `echo: ${text.replace(/<skill-invoked name="([^"]*)"[^>]*>[\s\S]*?<\/skill-invoked>/g, '$$$1').replace(/\[(tool|ask|slow|compact)\]/g, '').trim()}`
       const wait = text.includes('[slow]') ? 250 : this.fast ? Math.max(1, this.delayMs / 3) : this.delayMs
-      for (const word of reply.split(/(?<= )/)) {
+      const words = reply.split(/(?<= )/)
+      for (const [n, word] of words.entries()) {
         await delay(wait, undefined, { signal })
+        if (text.includes('[compact]') && n === Math.floor(words.length / 2)) {
+          this.events.emit({ type: 'timeline', provider: 'mock', item: { type: 'compaction', status: 'completed' }, timestamp: new Date().toISOString() })
+        }
         this.emitItem({ type: 'assistant_message', text: word, messageId: turn.id }, turn.id)
       }
       store.get(this.id)!.updatedAt = new Date()

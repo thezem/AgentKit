@@ -63,6 +63,8 @@ type Turn = { id: string; accepted: boolean; done: ReturnType<typeof deferred<vo
 /** What each opencode server already has registered, per folder: `${dir}\0${name}` → config signature. */
 const registeredMcp = new WeakMap<object, Map<string, string>>()
 
+/** Context size after a step: everything the model read plus what it wrote. */
+const stepTotal = (t: any): number => (t.input ?? 0) + (t.output ?? 0) + (t.reasoning ?? 0) + (t.cache?.read ?? 0) + (t.cache?.write ?? 0)
 const STREAMING = new Set(['session.text.started', 'session.text.delta', 'session.reasoning.started', 'session.reasoning.delta'])
 const EXECUTION = new Set(['session.execution.started', 'session.execution.succeeded', 'session.execution.failed', 'session.execution.interrupted'])
 
@@ -70,6 +72,46 @@ export function modelRef(id: string, variant?: string | null): { providerID: str
   const slash = id.indexOf('/')
   if (slash < 1) throw new Error(`opencode model must be "provider/model", got "${id}"`)
   return { providerID: id.slice(0, slash), id: id.slice(slash + 1), ...(variant ? { variant } : {}) }
+}
+
+/**
+ * MCP servers live per folder on an opencode server. Shared (hub) URLs are registered once per folder and reused;
+ * exclusive disconnects anything else registered there. Call it before creating a session in that folder: OpenCode
+ * takes a session's tool list when the session is created, so a server added afterwards only reaches later sessions
+ * (the first thread in a new folder had no hub tools). True when it added a server.
+ */
+export async function installMcp(client: any, config: SessionConfig): Promise<boolean> {
+  let added = false
+  const wanted = config.mcpServers ?? {}
+  let registry = registeredMcp.get(client)
+  if (!registry) registeredMcp.set(client, (registry = new Map()))
+  const dir = config.cwd
+  for (const [server, mcp] of Object.entries(wanted)) {
+    const key = `${dir}\0${server}`
+    // A shared (hub) URL differs per session only by its last segment, the session token: that's not a change (the hub
+    // still serves an old token and finds the caller from the call itself). Re-adding would reconnect mid-turn.
+    const signature = JSON.stringify(config.mcp?.shared && 'url' in mcp ? { ...mcp, url: String(mcp.url).replace(/\/[^/]+$/, '') } : mcp)
+    if (config.mcp?.shared && registry.get(key) === signature) continue
+    await client.mcp.add({
+      server,
+      location: { directory: config.cwd },
+      config:
+        mcp.type === 'stdio'
+          ? { type: 'local', command: [mcp.command, ...(mcp.args ?? [])], environment: mcp.env, codemode: false }
+          : { type: 'remote', url: mcp.url, headers: mcp.headers, oauth: false, codemode: false },
+    })
+    registry.set(key, signature)
+    added = true
+  }
+  if (config.mcp?.exclusive) {
+    const listed: any[] = (await client.mcp.list({ location: { directory: config.cwd } }).catch(() => ({ data: [] }))).data ?? []
+    for (const entry of listed) {
+      if (wanted[entry.name]) continue
+      await client.mcp.disconnect({ server: entry.name, location: { directory: config.cwd } }).catch(() => undefined)
+      registry.delete(`${dir}\0${entry.name}`)
+    }
+  }
+  return added
 }
 
 export class OpenCodeSession implements ProviderSession {
@@ -137,37 +179,8 @@ export class OpenCodeSession implements ProviderSession {
     })
   }
 
-  /**
-   * MCP servers live per folder on an opencode server. Shared (hub) URLs are registered once
-   * per folder and reused; exclusive disconnects anything else registered there.
-   */
   private async installMcp(): Promise<void> {
-    const wanted = this.config.mcpServers ?? {}
-    let registry = registeredMcp.get(this.client)
-    if (!registry) registeredMcp.set(this.client, (registry = new Map()))
-    const dir = this.config.cwd
-    for (const [server, mcp] of Object.entries(wanted)) {
-      const key = `${dir}\0${server}`
-      const signature = JSON.stringify(mcp)
-      if (this.config.mcp?.shared && registry.get(key) === signature) continue
-      await this.client.mcp.add({
-        server,
-        location: this.location,
-        config:
-          mcp.type === 'stdio'
-            ? { type: 'local', command: [mcp.command, ...(mcp.args ?? [])], environment: mcp.env, codemode: false }
-            : { type: 'remote', url: mcp.url, headers: mcp.headers, oauth: false, codemode: false },
-      })
-      registry.set(key, signature)
-    }
-    if (this.config.mcp?.exclusive) {
-      const listed: any[] = (await this.client.mcp.list({ location: this.location }).catch(() => ({ data: [] }))).data ?? []
-      for (const entry of listed) {
-        if (wanted[entry.name]) continue
-        await this.client.mcp.disconnect({ server: entry.name, location: this.location }).catch(() => undefined)
-        registry.delete(`${dir}\0${entry.name}`)
-      }
-    }
+    await installMcp(this.client, this.config)
   }
 
   subscribe(listener: (event: AgentEvent) => void): () => void {
@@ -227,6 +240,7 @@ export class OpenCodeSession implements ProviderSession {
     if (options?.outputSchema !== undefined) throw new Error('opencode capsule does not support outputSchema yet')
     const turn: Turn = { id: randomUUID(), accepted: false, done: deferred<void>(), denied: false, interrupting: false }
     this.turn = turn
+    this.turnTokens = { input: 0, output: 0 }
     this.events.emit({ type: 'turn_started', provider: 'opencode', turnId: turn.id })
     try {
       await this.dispatch(prompt, options)
@@ -312,6 +326,7 @@ export class OpenCodeSession implements ProviderSession {
         // Execution started by someone else (TUI, another client). Surface it as a turn.
         const adopted: Turn = { id: randomUUID(), accepted: true, done: deferred<void>(), denied: false, interrupting: false }
         this.turn = adopted
+        this.turnTokens = { input: 0, output: 0 }
         this.events.emit({ type: 'turn_started', provider: 'opencode', turnId: adopted.id })
       }
       return
@@ -421,6 +436,14 @@ export class OpenCodeSession implements ProviderSession {
         return
       }
       case 'session.step.ended':
+        // Set now, not when usage() finishes: a fast model ends the turn first, and turn_completed's usage replaces the transcript's.
+        if (data.tokens) {
+          this.lastUsed = stepTotal(data.tokens)
+          // This turn, every step (model call) summed: input with cache reads and writes, output with reasoning.
+          const t = data.tokens
+          this.turnTokens.input += (t.input ?? 0) + (t.cache?.read ?? 0) + (t.cache?.write ?? 0)
+          this.turnTokens.output += (t.output ?? 0) + (t.reasoning ?? 0)
+        }
         void this.usage(data.tokens).then((usage) => this.events.emit({ type: 'usage', provider: 'opencode', usage, turnId: this.turn?.id }))
         break
       case 'permission.replied':
@@ -502,7 +525,9 @@ export class OpenCodeSession implements ProviderSession {
     return { usedTokens: this.lastUsed, maxTokens: await this.maxContext() }
   }
 
-  private async usage(stepTokens?: any): Promise<Usage> {
+  private turnTokens = { input: 0, output: 0 }
+
+  private async usage(_stepTokens?: any): Promise<Usage> {
     this.info = await this.client.session.get({ sessionID: this.id }).catch(() => this.info)
     const tokens = this.info?.tokens ?? {}
     return {
@@ -511,9 +536,10 @@ export class OpenCodeSession implements ProviderSession {
       cachedInputTokens: tokens.cache?.read,
       totalCostUsd: this.info?.cost,
       ...(await this.maxContext().then((max) => (max ? { contextWindowMaxTokens: max } : {}))),
-      ...(stepTokens
-        ? { contextWindowUsedTokens: (this.lastUsed = (stepTokens.input ?? 0) + (stepTokens.output ?? 0) + (stepTokens.reasoning ?? 0) + (stepTokens.cache?.read ?? 0) + (stepTokens.cache?.write ?? 0)) }
-        : {}),
+      // Always report the last step's context size (turn_completed's usage has no step of its own).
+      ...(this.lastUsed != null ? { contextWindowUsedTokens: this.lastUsed } : {}),
+      turnInputTokens: this.turnTokens.input,
+      turnOutputTokens: this.turnTokens.output,
     }
   }
 
