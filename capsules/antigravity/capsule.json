@@ -1,0 +1,14 @@
+{
+  "name": "antigravity",
+  "kind": "repo-capsule",
+  "runtime": "node>=22.6",
+  "language": "typescript",
+  "publicEntrypoint": "./index.ts",
+  "implements": "../shared/contract.ts#ProviderClient",
+  "hostRequirements": {
+    "binaries": ["agy (Antigravity CLI), signed in via `agy login`"],
+    "env": [],
+    "dependencies": [],
+    "scripts": {}
+  }
+}

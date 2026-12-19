@@ -25,6 +25,8 @@ export { createCodexClient } from '../capsules/codex/index.ts'
 export type { CodexCapsuleConfig } from '../capsules/codex/index.ts'
 export { createOpenCodeClient } from '../capsules/opencode/index.ts'
 export type { OpenCodeCapsuleConfig } from '../capsules/opencode/index.ts'
+export { createAntigravityClient } from '../capsules/antigravity/index.ts'
+export type { AntigravityCapsuleConfig } from '../capsules/antigravity/index.ts'
 export { createMockClient } from '../capsules/mock/index.ts'
 export type { MockCapsuleConfig } from '../capsules/mock/index.ts'
 

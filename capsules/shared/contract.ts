@@ -9,7 +9,7 @@
  * (src/) is the only thing that knows about more than one capsule.
  */
 
-export type ProviderId = 'claude' | 'codex' | 'opencode' | 'mock' | (string & {})
+export type ProviderId = 'claude' | 'codex' | 'opencode' | 'antigravity' | 'mock' | (string & {})
 
 export type Metadata = Record<string, unknown>
 

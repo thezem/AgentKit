@@ -41,6 +41,10 @@
       "types": "./dist/capsules/opencode/index.d.ts",
       "import": "./dist/capsules/opencode/index.js"
     },
+    "./capsules/antigravity": {
+      "types": "./dist/capsules/antigravity/index.d.ts",
+      "import": "./dist/capsules/antigravity/index.js"
+    },
     "./capsules/mock": {
       "types": "./dist/capsules/mock/index.d.ts",
       "import": "./dist/capsules/mock/index.js"

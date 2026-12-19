@@ -1,3 +1,4 @@
+import { createAntigravityClient, type AntigravityCapsuleConfig } from '../capsules/antigravity/index.ts'
 import { createClaudeCodeClient, type ClaudeCodeCapsuleConfig } from '../capsules/claude-code/index.ts'
 import { createCodexClient, type CodexCapsuleConfig } from '../capsules/codex/index.ts'
 import { createMockClient, type MockCapsuleConfig } from '../capsules/mock/index.ts'
@@ -31,6 +32,7 @@ export interface AgentKitOptions {
   claude?: ClaudeCodeCapsuleConfig | false
   codex?: CodexCapsuleConfig | false
   opencode?: OpenCodeCapsuleConfig | false
+  antigravity?: AntigravityCapsuleConfig | false
   mock?: MockCapsuleConfig | boolean
   /** Bring your own capsule (anything implementing ProviderClient). */
   providers?: ProviderClient[]
@@ -128,6 +130,7 @@ export class AgentKit {
     if (options.claude !== false) this.register(createClaudeCodeClient(options.claude || {}))
     if (options.codex !== false) this.register(createCodexClient(options.codex || {}))
     if (options.opencode !== false) this.register(createOpenCodeClient(options.opencode || {}))
+    if (options.antigravity !== false) this.register(createAntigravityClient(options.antigravity || {}))
     if (options.mock) this.register(createMockClient(options.mock === true ? {} : options.mock))
     for (const client of options.providers ?? []) this.register(client)
   }
@@ -484,7 +487,11 @@ export class AgentKit {
     let onPermission = options.onPermission
     if (!options.mode && options.access) {
       const native = modeForAccess(provider, options.access)
-      const nativeIsUnattended = (provider === 'claude' && native === 'bypassPermissions') || (provider === 'codex' && native === 'full-access') || (provider === 'mock' && native === 'auto')
+      const nativeIsUnattended =
+        (provider === 'claude' && native === 'bypassPermissions') ||
+        (provider === 'codex' && native === 'full-access') ||
+        (provider === 'antigravity' && native === 'full-access') ||
+        (provider === 'mock' && native === 'auto')
       if (options.access === 'full-access' && !nativeIsUnattended) onPermission = onPermission ? policies.firstOf(onPermission, policies.allowAll()) : policies.allowAll()
       if (options.access === 'auto-edit' && provider === 'opencode') onPermission = onPermission ? policies.firstOf(onPermission, policies.acceptEdits()) : policies.acceptEdits()
     }
