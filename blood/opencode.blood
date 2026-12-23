@@ -1,0 +1,505 @@
+namespace agentkit
+
+// OpenCode capsule (run-mode streaming), ported from `capsules/opencode`.
+// The TS capsule drives `opencode serve` + `@opencode/client` (HTTP+SSE);
+// this Blood port drives `opencode run --format json` as a long-lived
+// child via `std.sys.spawn_io`, streaming its JSONL part events live,
+// with `--session <id>` for resume, `--agent` for modes, and
+// `opencode session list/export` for listing and history. Lost vs serve
+// mode: mid-turn permission/question round-trips (run mode is
+// non-interactive; `--auto` maps to AllowAll), steer, fork, compact,
+// rewind, goals, slash commands, system-prompt append, exact catalogs.
+
+pub fn opencode_capabilities() -> Capabilities {
+    Capabilities {
+        streaming: true,
+        reasoning_stream: true,
+        tool_detail: true,
+        persistence: true,
+        session_listing: true,
+        history: true,
+        mode_switch: true,
+        model_switch: true,
+        images: true,
+        complete: true,
+    }
+}
+
+pub fn opencode_modes() -> Vec<AgentMode> {
+    [
+        AgentMode { id: "build".clone(), label: "Build".clone(), ..AgentMode {} },
+        AgentMode { id: "plan".clone(), label: "Plan".clone(), description: "Read-only planning agent.".clone(), ..AgentMode {} },
+    ]
+}
+
+priv struct OcTurn {
+    pub events: Vec<AgentEvent> = []
+    pub emitted: Vec<(str, str)> = []
+    pub tool_states: Vec<(str, str)> = []
+    pub usage: Usage = Usage {}
+    pub session_id: str = ""
+    pub last_final: str = ""
+    pub error: str = ""
+}
+
+priv fn oc_emit(mut st: OcTurn, item: TimelineItem, turn_id: str) {
+    st.events.push(AgentEvent.Timeline { provider: Provider.OpenCode, item: item.clone(), turn_id: turn_id.clone(), timestamp: "".clone() })
+}
+
+priv fn oc_suffix(mut st: OcTurn, part_id: str, kind: str, full: str, turn_id: str, message_id: str) {
+    let key = "$part_id:$kind".clone()
+    let prev = "".clone()
+    let found = false
+    for entry in st.emitted.clone() {
+        if entry.0 == key {
+            prev = entry.1.clone()
+            found = true
+        }
+    }
+    if full.len() <= prev.len() || !full.starts_with(prev.clone()) {
+        return
+    }
+    if found {
+        let kept: Vec<(str, str)> = []
+        for entry in st.emitted.clone() {
+            if entry.0 != key { kept.push(entry.clone()) }
+        }
+        kept.push((key.clone(), full.clone()))
+        st.emitted = kept
+    } else {
+        st.emitted.push((key.clone(), full.clone()))
+    }
+    let piece = full[prev.len()..].clone()
+    if kind == "text" {
+        st.last_final = full.clone()
+        oc_emit(mut st, TimelineItem.AssistantMessage { text: piece.clone(), message_id: message_id.clone() }, turn_id.clone())
+    } else {
+        oc_emit(mut st, TimelineItem.Reasoning { text: piece.clone() }, turn_id.clone())
+    }
+}
+
+priv fn oc_first_str(c: std.json.Cursor, keys: Vec<str>) -> str {
+    for k in keys.clone() {
+        let v = str_or(c.clone(), k.clone(), "")
+        if !v.is_empty() { return v.clone() }
+    }
+    "".clone()
+}
+
+pub fn oc_derive_detail(name: str, input: std.json.Cursor, output: str) -> ToolDetail {
+    let lower = lower_ascii(name.clone())
+    let file_path = oc_first_str(input.clone(), ["file_path".clone(), "filePath".clone(), "path".clone(), "notebook_path".clone()])
+    if lower.starts_with("mcp__".clone()) {
+        let parts = name.split("__".clone())
+        let server = if parts.len() > 1 { parts.get_cloned(1) ?? "".clone() } else { "".clone() }
+        let tool_parts: Vec<str> = []
+        let idx: u64 = 2
+        while idx < parts.len() {
+            tool_parts.push(parts.get_cloned(idx) ?? "".clone())
+            idx += 1
+        }
+        return ToolDetail.Mcp { server: server.clone(), tool: std.text.join(tool_parts.clone(), "__"), input_json: raw_of(input.clone()), output: output.clone() }
+    }
+    let shell_exact = lower == "bash" || lower == "shell" || lower == "exec" || lower == "command"
+    let shell_suffix = lower.ends_with("_bash") || lower.ends_with("_shell") || lower.ends_with("_exec") || lower.ends_with("_command")
+    if shell_exact || shell_suffix {
+        let command = oc_first_str(input.clone(), ["command".clone()])
+        if command.is_empty() {
+            let cmd_found: Option<std.json.Cursor> = try { input.clone().get_field("command")? } catch { std.json.Bad { .. } => Option.None }
+            if cmd_found is .Some(cmd_cur) {
+                let parts: Vec<str> = []
+                let ci: u64 = 0
+                while arr_at(cmd_cur.clone(), ci) is .Some(elem) {
+                    parts.push(try { elem.as_str()? } catch { std.json.Bad { .. } => "".clone() })
+                    ci += 1
+                }
+                command = std.text.join(parts.clone(), " ")
+            }
+        }
+        let cwd = oc_first_str(input.clone(), ["cwd".clone(), "workdir".clone()])
+        return ToolDetail.Shell { command: command.clone(), cwd: cwd.clone(), output: output.clone(), exit_code: -1 }
+    }
+    if lower == "read" || lower == "view" || lower == "notebookread" {
+        return ToolDetail.Read { file_path: file_path.clone(), content: output.clone(), offset: opt_u64(input.clone(), "offset") ?? 0, limit: opt_u64(input.clone(), "limit") ?? 0 }
+    }
+    if lower == "edit" || lower == "multiedit" || lower == "notebookedit" || lower == "patch" || lower == "apply_patch" {
+        let old_string = oc_first_str(input.clone(), ["old_string".clone(), "oldString".clone()])
+        let new_string = oc_first_str(input.clone(), ["new_string".clone(), "newString".clone()])
+        let diff = oc_first_str(input.clone(), ["patch".clone()])
+        if diff.is_empty() { diff = oc_first_str(input.clone(), ["diff".clone()]) }
+        return ToolDetail.Edit { file_path: file_path.clone(), old_string: old_string.clone(), new_string: new_string.clone(), unified_diff: diff.clone() }
+    }
+    if lower == "write" {
+        return ToolDetail.Write { file_path: file_path.clone(), content: oc_first_str(input.clone(), ["content".clone()]) }
+    }
+    if lower == "grep" || lower == "glob" || lower == "list" || lower == "ls" {
+        let kind = if lower == "glob" || lower == "list" || lower == "ls" { "glob".clone() } else { "grep".clone() }
+        let query = oc_first_str(input.clone(), ["pattern".clone(), "path".clone()])
+        return ToolDetail.Search { query: query.clone(), kind: kind.clone(), output: output.clone(), file_paths: [] }
+    }
+    if lower == "websearch" || lower == "web_search" {
+        return ToolDetail.Search { query: oc_first_str(input.clone(), ["query".clone()]), kind: "web".clone(), output: output.clone(), file_paths: [] }
+    }
+    if lower == "webfetch" || lower == "fetch" {
+        return ToolDetail.Fetch { url: oc_first_str(input.clone(), ["url".clone()]), prompt: oc_first_str(input.clone(), ["prompt".clone()]), output: output.clone() }
+    }
+    if lower == "task" || lower == "agent" || lower == "subagent" {
+        let agent_kind = oc_first_str(input.clone(), ["subagent_type".clone(), "agent".clone()])
+        return ToolDetail.SubAgent { description: oc_first_str(input.clone(), ["description".clone()]), sub_agent_type: agent_kind.clone(), child_session_id: "".clone(), output: output.clone() }
+    }
+    if lower == "exitplanmode" {
+        return ToolDetail.Plan { text: oc_first_str(input.clone(), ["plan".clone()]) }
+    }
+    if lower == "todo" {
+        let todos: Vec<TodoItem> = []
+        let todos_found: Option<std.json.Cursor> = try { input.clone().get_field("todos")? } catch { std.json.Bad { .. } => Option.None }
+        if todos_found is .Some(todo_list) {
+            let ti: u64 = 0
+            while arr_at(todo_list.clone(), ti) is .Some(todo) {
+                let text = oc_first_str(todo.clone(), ["content".clone()])
+                if text.is_empty() { text = oc_first_str(todo.clone(), ["text".clone()]) }
+                let raw_status = oc_first_str(todo.clone(), ["status".clone()])
+                let status = if raw_status == "completed" || raw_status == "in_progress" { raw_status.clone() } else { "pending".clone() }
+                todos.push(TodoItem { text: text.clone(), status: status.clone() })
+                ti += 1
+            }
+        }
+        return ToolDetail.Todo { items: todos.clone() }
+    }
+    ToolDetail.Unknown { input_json: raw_of(input.clone()), output: output.clone() }
+}
+
+priv fn oc_tool_output(state: std.json.Cursor) -> str {
+    let direct = oc_first_str(state.clone(), ["output".clone()])
+    if !direct.is_empty() { return direct.clone() }
+    let content_found: Option<std.json.Cursor> = try { state.clone().get_field("content")? } catch { std.json.Bad { .. } => Option.None }
+    if content_found is .Some(content) {
+        let parts: Vec<str> = []
+        let i: u64 = 0
+        while arr_at(content.clone(), i) is .Some(part) {
+            let ptype = str_or(part.clone(), "type", "")
+            if ptype == "text" {
+                parts.push(str_or(part.clone(), "text", ""))
+            } else {
+                let uri = str_or(part.clone(), "uri", "")
+                if uri.starts_with("data:".clone()) {
+                    parts.push("[image]".clone())
+                } else if !uri.is_empty() {
+                    parts.push(uri.clone())
+                }
+            }
+            i += 1
+        }
+        return std.text.join(parts.clone(), "\n")
+    }
+    "".clone()
+}
+
+priv fn oc_line(mut st: OcTurn, line: str, turn_id: str) {
+    let raw = std.bytes.of_str(line.clone())
+    let c = std.json.Cursor.new(raw.view_of())
+    let sid = str_or(c.clone(), "sessionID", "")
+    if !sid.is_empty() { st.session_id = sid.clone() }
+    let top_type = str_or(c.clone(), "type", "")
+    let part_found: Option<std.json.Cursor> = try { c.clone().get_field("part")? } catch { std.json.Bad { .. } => Option.None }
+    if part_found is .None {
+        if top_type == "error" {
+            let message = "".clone()
+            let err_found: Option<std.json.Cursor> = try { c.clone().get_field("error")? } catch { std.json.Bad { .. } => Option.None }
+            if err_found is .Some(err_cur) {
+                message = oc_first_str(err_cur.clone(), ["message".clone()])
+                if message.is_empty() {
+                    let data_found: Option<std.json.Cursor> = try { err_cur.clone().get_field("data")? } catch { std.json.Bad { .. } => Option.None }
+                    if data_found is .Some(data_cur) {
+                        message = oc_first_str(data_cur.clone(), ["message".clone()])
+                    }
+                }
+                if message.is_empty() { message = raw_of(err_cur.clone()) }
+            }
+            if message.is_empty() { message = "opencode error".clone() }
+            st.error = message.clone()
+            oc_emit(mut st, TimelineItem.Error { message: message.clone() }, turn_id.clone())
+        }
+        return
+    }
+    let part: std.json.Cursor = match part_found {
+        .Some(pf) => pf.clone(),
+        .None => c.clone(),
+    }
+    let part_type = str_or(part.clone(), "type", "")
+    let part_id = str_or(part.clone(), "id", "")
+    if part_type == "text" {
+        oc_suffix(mut st, part_id.clone(), "text", str_or(part.clone(), "text", ""), turn_id.clone(), part_id.clone())
+        return
+    }
+    if part_type == "reasoning" {
+        oc_suffix(mut st, part_id.clone(), "reasoning", str_or(part.clone(), "text", ""), turn_id.clone(), part_id.clone())
+        return
+    }
+    if part_type == "tool" {
+        let call_id_raw = str_or(part.clone(), "callID", "")
+        let call_id = if call_id_raw.is_empty() { part_id.clone() } else { call_id_raw.clone() }
+        let name = str_or(part.clone(), "tool", "")
+        if name.is_empty() { name = str_or(part.clone(), "name", "tool") }
+        let state_found: Option<std.json.Cursor> = try { part.clone().get_field("state")? } catch { std.json.Bad { .. } => Option.None }
+        let state: std.json.Cursor = match state_found {
+            .Some(s) => s.clone(),
+            .None => part.clone(),
+        }
+        let state_raw = raw_of(state.clone())
+        let seen = false
+        let changed = true
+        for entry in st.tool_states.clone() {
+            if entry.0 == call_id {
+                seen = true
+                if entry.1 == state_raw { changed = false }
+            }
+        }
+        if changed {
+            if seen {
+                let kept: Vec<(str, str)> = []
+                for entry in st.tool_states.clone() {
+                    if entry.0 != call_id { kept.push(entry.clone()) }
+                }
+                kept.push((call_id.clone(), state_raw.clone()))
+                st.tool_states = kept
+            } else {
+                st.tool_states.push((call_id.clone(), state_raw.clone()))
+            }
+            let raw_status = str_or(state.clone(), "status", "")
+            let status = if raw_status == "completed" { ToolStatus.Completed } else if raw_status == "error" { ToolStatus.Failed } else { ToolStatus.Running }
+            let error = "".clone()
+            let err_found: Option<std.json.Cursor> = try { state.clone().get_field("error")? } catch { std.json.Bad { .. } => Option.None }
+            if err_found is .Some(err_cur) {
+                error = oc_first_str(err_cur.clone(), ["message".clone()])
+                if error.is_empty() { error = raw_of(err_cur.clone()) }
+            }
+            let input_found: Option<std.json.Cursor> = try { state.clone().get_field("input")? } catch { std.json.Bad { .. } => Option.None }
+            let input: std.json.Cursor = match input_found {
+                .Some(ic) => ic.clone(),
+                .None => state.clone(),
+            }
+            let detail = oc_derive_detail(name.clone(), input.clone(), oc_tool_output(state.clone()))
+            oc_emit(mut st, TimelineItem.ToolCall(ToolCall { call_id: call_id.clone(), name: name.clone(), status: status, detail: detail.clone(), error: error.clone(), input_chars: 0 }), turn_id.clone())
+        }
+        return
+    }
+    if part_type == "step-finish" || part_type == "step_finish" {
+        let tokens_found: Option<std.json.Cursor> = try { part.clone().get_field("tokens")? } catch { std.json.Bad { .. } => Option.None }
+        if tokens_found is .Some(tokens) {
+            st.usage.input_tokens += opt_u64(tokens.clone(), "input") ?? 0
+            st.usage.output_tokens += opt_u64(tokens.clone(), "output") ?? 0
+            let cache_found: Option<std.json.Cursor> = try { tokens.clone().get_field("cache")? } catch { std.json.Bad { .. } => Option.None }
+            if cache_found is .Some(cache) {
+                st.usage.cached_input_tokens += opt_u64(cache.clone(), "read") ?? 0
+            }
+        }
+        let cost = opt_f64(part.clone(), "cost") ?? 0.0
+        if cost > 0.0 { st.usage.total_cost_usd += cost }
+        return
+    }
+}
+
+priv fn oc_read_line(mut child: std.sys.IoChild, mut buf: Vec<u8>) -> Option<str> needs { std.sys.Process } {
+    let idx: u64 = 0
+    while idx < buf.len() {
+        if (buf.get_cloned(idx) ?? 0) == '\n' {
+            let line = std.text.from_utf8_lossy(buf.slice(0, idx)).clone()
+            let rest = buf.slice(idx + 1, buf.len())
+            buf.clear()
+            for b in rest.clone() { buf.push(b.clone()) }
+            let trimmed = line.trim().clone()
+            if trimmed.is_empty() {
+                idx = 0
+                continue
+            }
+            return .Some(trimmed.clone())
+        }
+        idx += 1
+    }
+    let tmp = std.bytes.Bytes.new()
+    let n = try { child.read_stdout_within(mut tmp, 250000000)? } catch { std.sys.IoError { .. } => return .None }
+    if n == 0 { return .None }
+    for b in tmp.view_of().clone() { buf.push(b.clone()) }
+    .None
+}
+
+pub fn opencode_run_turn(
+    prompt: Prompt,
+    cwd: str,
+    mode_id: str,
+    model: str,
+    session_id_in: str,
+    archived: bool,
+    auto_approve: bool,
+    turn_id: str,
+    message_id: str,
+    client_message_id: str,
+) -> StreamTurnResult needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let cmd = std.sys.command("opencode")
+    std.sys.arg(mut cmd, "run")
+    std.sys.arg(mut cmd, "--format")
+    std.sys.arg(mut cmd, "json")
+    if !mode_id.is_empty() {
+        std.sys.arg(mut cmd, "--agent")
+        std.sys.arg(mut cmd, mode_id.clone())
+    }
+    if !model.is_empty() {
+        std.sys.arg(mut cmd, "--model")
+        std.sys.arg(mut cmd, model.clone())
+    }
+    if !session_id_in.is_empty() {
+        std.sys.arg(mut cmd, "--session")
+        std.sys.arg(mut cmd, session_id_in.clone())
+    }
+    if auto_approve {
+        std.sys.arg(mut cmd, "--auto")
+    }
+    if archived {
+        std.sys.arg(mut cmd, "--archived")
+    }
+    for path in prompt.image_paths.clone() {
+        std.sys.arg(mut cmd, "-f")
+        std.sys.arg(mut cmd, path.clone())
+    }
+    std.sys.arg(mut cmd, prompt.text.clone())
+    if !cwd.is_empty() {
+        std.sys.in_dir(mut cmd, cwd.clone())
+    }
+    let options = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Capture, own_group: true, reset_sigpipe: false }
+    let child = try { std.sys.spawn_io(cmd.clone(), options)? } catch { std.sys.IoError { .. } => return StreamTurnResult { status: RunStatus.Failed, error: "opencode CLI not found or not runnable (install opencode, then run `opencode auth login`)".clone(), ..StreamTurnResult {} } }
+    let st = OcTurn { session_id: session_id_in.clone(), ..OcTurn {} }
+    st.events.push(AgentEvent.Timeline { provider: Provider.OpenCode, item: TimelineItem.UserMessage { text: prompt.text.clone(), message_id: message_id.clone(), client_message_id: client_message_id.clone(), attachments: split_attachments(prompt.text.clone()).attachments.clone() }, turn_id: turn_id.clone(), timestamp: "".clone() })
+    st.events.push(AgentEvent.TurnStarted { provider: Provider.OpenCode, turn_id: turn_id.clone() })
+    let buf: Vec<u8> = []
+    let empty_ticks: u64 = 0
+    let exited = false
+    while !exited {
+        match oc_read_line(mut child, mut buf) {
+            .Some(text) => {
+                empty_ticks = 0
+                oc_line(mut st, text.clone(), turn_id.clone())
+            },
+            .None => {
+                let exited_now: Option<std.sys.Exit> = try { child.try_wait()? } catch { std.sys.IoError { .. } => Option.None }
+                if exited_now is .Some(_) {
+                    empty_ticks += 1
+                    if empty_ticks > 3 { exited = true }
+                }
+            },
+        }
+    }
+    let out = try { std.sys.IoChild.close(move child)? } catch { std.sys.IoError { .. } => std.sys.Output { status: std.sys.Exit.Unknown, stdout: "".clone(), stderr: "".clone() } }
+    if !out.stdout.is_empty() {
+        for line in out.stdout.clone().split("\n".clone()) {
+            let trimmed = line.trim().clone()
+            if !trimmed.is_empty() { oc_line(mut st, trimmed.clone(), turn_id.clone()) }
+        }
+    }
+    let exit_code: i64 = match out.status {
+        std.sys.Exit.Code { code } => code.to_i64(),
+        std.sys.Exit.Signal { number } => 128 + number.to_i64(),
+        std.sys.Exit.Unknown => -1,
+    }
+    if exit_code != 0 && st.last_final.is_empty() {
+        let stderr_text = out.stderr.trim().clone()
+        let err = if stderr_text.is_empty() { "opencode exited with code $exit_code".clone() } else if !st.error.is_empty() { st.error.clone() } else { stderr_text.clone() }
+        st.events.push(AgentEvent.TurnFailed { provider: Provider.OpenCode, turn_id: turn_id.clone(), error: err.clone() })
+        return StreamTurnResult { events: st.events.clone(), status: RunStatus.Failed, final_text: st.last_final.clone(), error: err.clone(), usage: st.usage.clone(), new_session_id: st.session_id.clone() }
+    }
+    st.events.push(AgentEvent.TurnCompleted { provider: Provider.OpenCode, turn_id: turn_id.clone(), usage: st.usage.clone() })
+    StreamTurnResult { events: st.events.clone(), status: RunStatus.Completed, final_text: st.last_final.clone(), error: "".clone(), usage: st.usage.clone(), new_session_id: st.session_id.clone() }
+}
+
+pub fn opencode_list_sessions(cwd: str) -> Vec<SessionSummary> needs { std.sys.Process, std.sys.Clock } {
+    let out_list: Vec<SessionSummary> = []
+    let cap = run_capture("opencode".clone(), ["session".clone(), "list".clone()], cwd.clone())
+    if !cap.spawned || cap.code != 0 { return out_list }
+    for line in cap.stdout.clone().split("\n".clone()) {
+        let trimmed = line.trim().clone()
+        if trimmed.is_empty() { continue }
+        if trimmed.starts_with("ses_".clone()) || trimmed.contains("\t") {
+            let cols = trimmed.split("\t".clone())
+            let sid = cols.get_cloned(0) ?? "".clone()
+            if sid.is_empty() { continue }
+            let title = cols.get_cloned(1) ?? "".clone()
+            let updated = cols.get_cloned(2) ?? "".clone()
+            out_list.push(SessionSummary { provider: Provider.OpenCode, session_id: sid.clone(), cwd: cwd.clone(), title: title.clone(), updated_at: updated.clone() })
+        }
+    }
+    out_list
+}
+
+pub fn opencode_history(session_id: str, cwd: str) -> Vec<TimelineItem> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let items: Vec<TimelineItem> = []
+    let cap = run_capture("opencode".clone(), ["session".clone(), "export".clone(), session_id.clone()], cwd.clone())
+    if !cap.spawned || cap.code != 0 { return items }
+    let raw = std.bytes.of_str(cap.stdout.clone())
+    let root = std.json.Cursor.new(raw.view_of())
+    let messages_found: Option<std.json.Cursor> = try { root.clone().get_field("messages")? } catch { std.json.Bad { .. } => Option.None }
+    if messages_found is .None { return items }
+    let messages: std.json.Cursor = match messages_found {
+        .Some(mf) => mf.clone(),
+        .None => root.clone(),
+    }
+    let i: u64 = 0
+    while arr_at(messages.clone(), i) is .Some(msg) {
+        let msg_type = str_or(msg.clone(), "type", "")
+        let msg_id = str_or(msg.clone(), "id", "")
+        if msg_type == "user" {
+            let text = str_or(msg.clone(), "text", "")
+            items.push(TimelineItem.UserMessage { text: text.clone(), message_id: msg_id.clone(), client_message_id: "".clone(), attachments: split_attachments(text.clone()).attachments.clone() })
+        } else if msg_type == "assistant" {
+            let content_found: Option<std.json.Cursor> = try { msg.clone().get_field("content")? } catch { std.json.Bad { .. } => Option.None }
+            if content_found is .Some(content) {
+                let j: u64 = 0
+                while arr_at(content.clone(), j) is .Some(part) {
+                    let part_type = str_or(part.clone(), "type", "")
+                    if part_type == "text" {
+                        items.push(TimelineItem.AssistantMessage { text: str_or(part.clone(), "text", ""), message_id: msg_id.clone() })
+                    } else if part_type == "reasoning" {
+                        let reasoning_text = str_or(part.clone(), "text", "")
+                        if !reasoning_text.is_empty() {
+                            items.push(TimelineItem.Reasoning { text: reasoning_text.clone() })
+                        }
+                    } else if part_type == "tool" {
+                        let call_id_raw = str_or(part.clone(), "callID", "")
+                        let call_id = if call_id_raw.is_empty() { str_or(part.clone(), "id", "") } else { call_id_raw.clone() }
+                        let name = str_or(part.clone(), "tool", "")
+                        if name.is_empty() { name = str_or(part.clone(), "name", "tool") }
+                        let state_found: Option<std.json.Cursor> = try { part.clone().get_field("state")? } catch { std.json.Bad { .. } => Option.None }
+                        let state: std.json.Cursor = match state_found {
+                            .Some(s) => s.clone(),
+                            .None => part.clone(),
+                        }
+                        let raw_status = str_or(state.clone(), "status", "")
+                        let status = if raw_status == "completed" { ToolStatus.Completed } else if raw_status == "error" { ToolStatus.Failed } else { ToolStatus.Running }
+                        let input_found: Option<std.json.Cursor> = try { state.clone().get_field("input")? } catch { std.json.Bad { .. } => Option.None }
+                        let input: std.json.Cursor = match input_found {
+                            .Some(ic) => ic.clone(),
+                            .None => state.clone(),
+                        }
+                        let detail = oc_derive_detail(name.clone(), input.clone(), oc_tool_output(state.clone()))
+                        items.push(TimelineItem.ToolCall(ToolCall { call_id: call_id.clone(), name: name.clone(), status: status, detail: detail.clone(), error: "".clone(), input_chars: 0 }))
+                    }
+                    j += 1
+                }
+            }
+        }
+        i += 1
+    }
+    items
+}
+
+pub fn opencode_complete(prompt_text: str, model: str, cwd: str) -> StreamTurnResult needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    opencode_run_turn(Prompt.from_text(prompt_text.clone()), cwd.clone(), "build".clone(), model.clone(), "".clone(), true, false, "".clone(), "".clone(), "".clone())
+}
+
+test "opencode derive detail" {
+    let line = "{\"command\":\"ls -la\",\"cwd\":\"/tmp\"}"
+    let raw = std.bytes.of_str(line.clone())
+    let input = std.json.Cursor.new(raw.view_of())
+    let detail = oc_derive_detail("bash", input.clone(), "total 0")
+    let ok = detail is .Shell { command, .. } && command == "ls -la"
+    assert ok
+}

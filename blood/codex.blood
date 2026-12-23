@@ -1,0 +1,1976 @@
+namespace agentkit
+
+// Codex capsule: `codex app-server` JSON-RPC 2.0 over stdio, ported from
+// `capsules/codex`. Each operation spawns a throwaway server via
+// `std.sys.spawn_io` (writable stdin, readable stdout), does its work, and
+// aborts it. Thread ids are durable server-side, so resume/list/history/
+// fork/archive work across processes even though no server stays alive
+// between turns. The one loss vs the TS capsule: with no server held open,
+// Codex's background goal turns only run while one of our turns is live.
+
+pub struct CodexTurnConfig {
+    pub cwd: str = ""
+    pub mode_id: str = "auto"
+    pub model: str = ""
+    pub thinking: str = ""
+    pub fast: bool = false
+    pub system_prompt: str = ""
+    pub base_instructions: str = ""
+    pub thread_id: str = ""
+    pub ephemeral: bool = false
+    pub structured: bool = false
+    pub client_message_id: str = ""
+    pub hub_servers: Vec<McpServerConfig> = []
+    pub mcp_exclusive: bool = false
+}
+
+pub fn codex_modes() -> Vec<AgentMode> {
+    [
+        AgentMode { id: "plan".clone(), label: "Plan".clone(), description: "Codex's plan mode: read-only, plans first, can ask you structured questions.".clone(), ..AgentMode {} },
+        AgentMode { id: "read-only".clone(), label: "Read only".clone(), description: "Can read files; asks before any write or command.".clone(), ..AgentMode {} },
+        AgentMode { id: "auto".clone(), label: "Default".clone(), description: "Edits inside the workspace, asks before leaving the sandbox.".clone(), ..AgentMode {} },
+        AgentMode { id: "full-access".clone(), label: "Full Access".clone(), description: "No sandbox, no approval prompts.".clone(), unattended: true },
+    ]
+}
+
+pub fn codex_capabilities() -> Capabilities {
+    Capabilities {
+        goals: true,
+        goal_pause: true,
+        goal_budget: true,
+        streaming: true,
+        reasoning_stream: true,
+        tool_detail: true,
+        permissions: true,
+        questions: true,
+        persistence: true,
+        session_listing: true,
+        history: true,
+        mode_switch: true,
+        model_switch: true,
+        thinking_switch: true,
+        fast_mode: true,
+        mcp_servers: true,
+        steer: false,
+        slash_commands: false,
+        images: true,
+        structured_output: true,
+        rewind_conversation: true,
+        rewind_files: false,
+        archive: true,
+        system_prompt: true,
+        fork: true,
+        compact: true,
+        plan_usage: true,
+        complete: true,
+        transcribe: false,
+    }
+}
+
+priv fn codex_preset(mode_id: str) -> (str, str, str) {
+    // (approvalPolicy, sandbox, sandboxPolicyJSON)
+    match mode_id {
+        "read-only" => ("on-request".clone(), "read-only".clone(), "{\"type\":\"readOnly\",\"networkAccess\":false}".clone()),
+        "plan" => ("on-request".clone(), "read-only".clone(), "{\"type\":\"readOnly\",\"networkAccess\":false}".clone()),
+        "full-access" => ("never".clone(), "danger-full-access".clone(), "{\"type\":\"dangerFullAccess\"}".clone()),
+        _ => ("on-request".clone(), "workspace-write".clone(), "{\"type\":\"workspaceWrite\",\"writableRoots\":[],\"networkAccess\":false,\"excludeTmpdirEnvVar\":false,\"excludeSlashTmp\":false}".clone()),
+    }
+}
+
+// ------------------------------------------------------------ JSON helpers
+
+
+priv fn json_escape(s: str) -> str {
+    let bytes = std.bytes.of_str(s.clone())
+    let out: Vec<u8> = []
+    for b in bytes.clone() {
+        if b == '"' {
+            out.push('\\')
+            out.push('"')
+        } else if b == '\\' {
+            out.push('\\')
+            out.push('\\')
+        } else if b == '\n' {
+            out.push('\\')
+            out.push('n')
+        } else if b == '\r' {
+            out.push('\\')
+            out.push('r')
+        } else if b == '\t' {
+            out.push('\\')
+            out.push('t')
+        } else if b < 32 {
+            out.push('\\')
+            out.push('u')
+            out.push('0')
+            out.push('0')
+            for c in hex2(b) { out.push(c) }
+        } else {
+            out.push(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.clone()).clone()
+}
+
+priv fn hex2(b: u8) -> Vec<u8> {
+    let digits = b"0123456789abcdef"
+    let hi = (b / 16).to_u64()
+    let lo = (b % 16).to_u64()
+    [digits[hi], digits[lo]]
+}
+
+priv fn base64_encode(data: Vec<u8>) -> str {
+    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < data.len() {
+        let b0 = data.get_cloned(i) ?? 0
+        let b1 = if i + 1 < data.len() { data.get_cloned(i + 1) ?? 0 } else { 0 }
+        let b2 = if i + 2 < data.len() { data.get_cloned(i + 2) ?? 0 } else { 0 }
+        let n = (b0.to_u64() << 16) | (b1.to_u64() << 8) | b2.to_u64()
+        out.push(alphabet[(n >> 18) & 63])
+        out.push(alphabet[(n >> 12) & 63])
+        if i + 1 < data.len() {
+            out.push(alphabet[(n >> 6) & 63])
+        } else {
+            out.push('=')
+        }
+        if i + 2 < data.len() {
+            out.push(alphabet[n & 63])
+        } else {
+            out.push('=')
+        }
+        i += 3
+    }
+    std.text.from_utf8_lossy(out.clone()).clone()
+}
+
+
+
+
+
+
+
+priv fn jesc(s: str) -> str {
+    json_escape(s.clone()).clone()
+}
+
+priv fn opt_str(c: std.json.Cursor, key: str) -> Option<str> {
+    try { c.opt_str(key.clone())? } catch { std.json.Bad { .. } => Option.None }
+}
+
+priv fn opt_i64(c: std.json.Cursor, key: str) -> Option<i64> {
+    try { c.opt_i64(key.clone())? } catch { std.json.Bad { .. } => Option.None }
+}
+
+priv fn opt_u64(c: std.json.Cursor, key: str) -> Option<u64> {
+    try { c.opt_u64(key.clone())? } catch { std.json.Bad { .. } => Option.None }
+}
+
+priv fn opt_f64(c: std.json.Cursor, key: str) -> Option<f64> {
+    try { c.opt_f64(key.clone())? } catch { std.json.Bad { .. } => Option.None }
+}
+
+priv fn opt_bool(c: std.json.Cursor, key: str) -> Option<bool> {
+    try { c.opt_bool(key.clone())? } catch { std.json.Bad { .. } => Option.None }
+}
+
+priv fn str_or(c: std.json.Cursor, key: str, fallback: str) -> str {
+    opt_str(c.clone(), key.clone()) ?? fallback.clone()
+}
+
+priv fn raw_of(c: std.json.Cursor) -> str {
+    let text: str = try { std.text.from_utf8_lossy(c.raw()?).clone() } catch { std.json.Bad { .. } => "".clone() }
+    text.clone()
+}
+
+priv fn arr_at(c: std.json.Cursor, i: u64) -> Option<std.json.Cursor> {
+    try { .Some(c.index(i)?) } catch { std.json.Bad { .. } => Option.None }
+}
+
+priv fn str_list(c: std.json.Cursor, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let found_0: Option<std.json.Cursor> = try { c.clone().get_field(key.clone())? } catch { std.json.Bad { .. } => Option.None }
+    if found_0 is .Some(arr) {
+        let i: u64 = 0
+        while arr_at(arr.clone(), i) is .Some(elem) {
+            let text = try { elem.as_str()? } catch { std.json.Bad { .. } => "".clone() }
+            if text.is_empty() {
+                out.push(str_or(elem.clone(), "text", ""))
+            } else {
+                out.push(text.clone())
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn epoch_iso(secs: i64) -> str {
+    if secs <= 0 { return "".clone() }
+    let epoch = try { std.time.parse_rfc3339("1970-01-01T00:00:00Z")? } catch { std.Malformed { .. } => return "".clone() }
+    let ts = try { std.time.add(epoch.clone(), std.time.seconds(secs))? } catch { std.Overflow { .. } => return "".clone() }
+    std.time.format_rfc3339(ts.clone()).clone()
+}
+
+priv fn base64_of(data: Vec<u8>) -> str {
+    base64_encode(data.clone()).clone()
+}
+
+// ------------------------------------------------------------ item mapping
+
+pub fn codex_tool_status(raw: str) -> ToolStatus {
+    match raw {
+        "completed" => ToolStatus.Completed,
+        "failed" => ToolStatus.Failed,
+        "declined" => ToolStatus.Canceled,
+        "interrupted" => ToolStatus.Canceled,
+        _ => ToolStatus.Running,
+    }
+}
+
+priv fn make_tool(id: str, name: str, status: ToolStatus, detail: ToolDetail, error: str) -> TimelineItem {
+    TimelineItem.ToolCall(ToolCall { call_id: id.clone(), name: name.clone(), status: status, detail: detail.clone(), error: error.clone(), input_chars: 0 })
+}
+
+/// One Codex v2 `ThreadItem` → timeline item (port of `mapCodexItem`).
+pub fn codex_map_item(item: std.json.Cursor) -> Option<TimelineItem> {
+    let item_type = str_or(item.clone(), "type", "")
+    let item_id = str_or(item.clone(), "id", "")
+    let status = codex_tool_status(str_or(item.clone(), "status", ""))
+    match item_type.clone() {
+        "userMessage" => {
+            let parts = str_list(item.clone(), "content")
+            let text = std.text.join(parts.clone(), "\n")
+            let client_id = str_or(item.clone(), "clientId", "")
+            .Some(TimelineItem.UserMessage { text: text.clone(), message_id: item_id.clone(), client_message_id: client_id.clone(), attachments: [] })
+        },
+        "agentMessage" => .Some(TimelineItem.AssistantMessage { text: str_or(item.clone(), "text", ""), message_id: item_id.clone() }),
+        "reasoning" => {
+            let parts = str_list(item.clone(), "summary")
+            for p in str_list(item.clone(), "content") { parts.push(p.clone()) }
+            let text = std.text.join(parts.clone(), "\n")
+            if text.is_empty() { .None } else { .Some(TimelineItem.Reasoning { text: text.clone() }) }
+        },
+        "plan" => .Some(make_tool(item_id.clone(), "plan", ToolStatus.Completed, ToolDetail.Plan { text: str_or(item.clone(), "text", "") }, "")),
+        "commandExecution" => .Some(make_tool(item_id.clone(), "shell", status, ToolDetail.Shell {
+            command: str_or(item.clone(), "command", ""),
+            cwd: str_or(item.clone(), "cwd", ""),
+            output: str_or(item.clone(), "aggregatedOutput", ""),
+            exit_code: opt_i64(item.clone(), "exitCode") ?? -1,
+        }, "")),
+        "fileChange" => codex_map_file_change(item.clone(), item_id.clone(), status),
+        "mcpToolCall" => {
+            let server = str_or(item.clone(), "server", "")
+            let tool = str_or(item.clone(), "tool", "")
+            let output = "".clone()
+            let error = "".clone()
+            let found_1: Option<std.json.Cursor> = try { item.clone().get_field("result")? } catch { std.json.Bad { .. } => Option.None }
+            if found_1 is .Some(r) {
+                output = raw_of_field(r.clone(), "structuredContent")
+                if output.is_empty() { output = raw_of_field(r.clone(), "content") }
+            }
+            let found_900: Option<std.json.Cursor> = try { item.clone().get_field("error")? } catch { std.json.Bad { .. } => Option.None }
+            if found_900 is .Some(e) { error = str_or(e.clone(), "message", "") }
+            .Some(make_tool(item_id.clone(), "mcp__${server}__${tool}", status, ToolDetail.Mcp { server: server.clone(), tool: tool.clone(), input_json: raw_of_field(item.clone(), "arguments"), output: output.clone() }, error.clone()))
+        },
+        "dynamicToolCall" => .Some(make_tool(item_id.clone(), str_or(item.clone(), "tool", "tool"), status, ToolDetail.Unknown { input_json: raw_of_field(item.clone(), "arguments"), output: raw_of_field(item.clone(), "contentItems") }, "")),
+        "webSearch" => {
+            let query = str_or(item.clone(), "query", "")
+            if query.is_empty() {
+                let found_901: Option<std.json.Cursor> = try { item.clone().get_field("action")? } catch { std.json.Bad { .. } => Option.None }
+                if found_901 is .Some(a) { query = str_or(a.clone(), "query", "") }
+            }
+            .Some(make_tool(item_id.clone(), "web_search", ToolStatus.Completed, ToolDetail.Search { query: query.clone(), kind: "web".clone(), output: "".clone(), file_paths: [] }, ""))
+        },
+        "collabAgentToolCall" => {
+            let child = "".clone()
+            let found_2: Option<std.json.Cursor> = try { item.clone().get_field("receiverThreadIds")? } catch { std.json.Bad { .. } => Option.None }
+            if found_2 is .Some(arr) {
+                if arr_at(arr.clone(), 0) is .Some(first) {
+                    child = try { first.as_str()? } catch { std.json.Bad { .. } => "".clone() }
+                }
+            }
+            .Some(make_tool(item_id.clone(), "collab:${str_or(item.clone(), "tool", "")}", status, ToolDetail.SubAgent { description: str_or(item.clone(), "prompt", ""), sub_agent_type: "".clone(), child_session_id: child.clone(), output: "".clone() }, ""))
+        },
+        "imageView" => .Some(make_tool(item_id.clone(), "view_image", ToolStatus.Completed, ToolDetail.Read { file_path: str_or(item.clone(), "path", ""), content: "".clone(), offset: 0, limit: 0 }, "")),
+        "contextCompaction" => .Some(TimelineItem.Compaction { status: "completed".clone() }),
+        "enteredReviewMode" => .None,
+        "exitedReviewMode" => .None,
+        "hookPrompt" => .None,
+        "functionCallOutput" => .None,
+        "extension" => .Some(make_tool(item_id.clone(), str_or(item.clone(), "kind", "extension"), if str_or(item.clone(), "status", "").is_empty() { ToolStatus.Completed } else { status }, ToolDetail.Unknown { input_json: raw_of(item.clone()), output: "".clone() }, "")),
+        _ => {
+            if item_type.ends_with("message") || item_type == "reasoning" || item_type == "plan" {
+                .None
+            } else {
+                let name = str_or(item.clone(), "kind", "")
+                if name.is_empty() { name = str_or(item.clone(), "tool", "") }
+                if name.is_empty() { name = str_or(item.clone(), "name", "") }
+                if name.is_empty() { name = item_type.clone() }
+                let st = if str_or(item.clone(), "status", "").is_empty() { ToolStatus.Completed } else { status }
+                .Some(make_tool(item_id.clone(), name.clone(), st, ToolDetail.Unknown { input_json: "{}", output: "".clone() }, ""))
+            }
+        },
+    }
+}
+
+priv fn raw_of_field(c: std.json.Cursor, key: str) -> str {
+    let found_902: Option<std.json.Cursor> = try { c.clone().get_field(key.clone())? } catch { std.json.Bad { .. } => Option.None }
+    if found_902 is .Some(f) { raw_of(f.clone()) } else { "".clone() }
+}
+
+priv fn strip_add_diff(diff: str) -> str {
+    if !diff.contains("\n+".clone()) { return diff.clone() }
+    let kept: Vec<str> = []
+    for line in diff.split("\n".clone()) {
+        if line.starts_with("+".clone()) && !line.starts_with("+++") {
+            kept.push(line[1..].clone())
+        }
+    }
+    std.text.join(kept.clone(), "\n")
+}
+
+priv fn codex_map_file_change(item: std.json.Cursor, item_id: str, status: ToolStatus) -> Option<TimelineItem> {
+    let paths: Vec<str> = []
+    let diffs: Vec<str> = []
+    let single_path = "".clone()
+    let single_kind = "".clone()
+    let single_diff = "".clone()
+    let found_3: Option<std.json.Cursor> = try { item.clone().get_field("changes")? } catch { std.json.Bad { .. } => Option.None }
+    if found_3 is .Some(arr) {
+        let i: u64 = 0
+        while arr_at(arr.clone(), i) is .Some(elem) {
+            let path = str_or(elem.clone(), "path", "")
+            let diff = str_or(elem.clone(), "diff", "")
+            let kind_type = "".clone()
+            let found_903: Option<std.json.Cursor> = try { elem.clone().get_field("kind")? } catch { std.json.Bad { .. } => Option.None }
+            if found_903 is .Some(k) { kind_type = str_or(k.clone(), "type", "") }
+            paths.push(path.clone())
+            diffs.push(diff.clone())
+            if i == 0 {
+                single_path = path.clone()
+                single_kind = kind_type.clone()
+                single_diff = diff.clone()
+            }
+            i += 1
+        }
+    }
+    if paths.len() == 1 && single_kind == "add" {
+        return .Some(make_tool(item_id.clone(), "apply_patch", status, ToolDetail.Write { file_path: single_path.clone(), content: strip_add_diff(single_diff.clone()) }, ""))
+    }
+    .Some(make_tool(item_id.clone(), "apply_patch", status, ToolDetail.Edit { file_path: std.text.join(paths.clone(), ", "), old_string: "".clone(), new_string: "".clone(), unified_diff: std.text.join(diffs.clone(), "\n") }, ""))
+}
+
+pub fn codex_usage_from(token_usage: std.json.Cursor) -> Usage {
+    let usage = Usage {}
+    let found_4: Option<std.json.Cursor> = try { token_usage.clone().get_field("total")? } catch { std.json.Bad { .. } => Option.None }
+    if found_4 is .Some(t) {
+        usage.input_tokens = opt_u64(t.clone(), "inputTokens") ?? 0
+        usage.cached_input_tokens = opt_u64(t.clone(), "cachedInputTokens") ?? 0
+        usage.output_tokens = opt_u64(t.clone(), "outputTokens") ?? 0
+    }
+    let found_5: Option<std.json.Cursor> = try { token_usage.clone().get_field("last")? } catch { std.json.Bad { .. } => Option.None }
+    if found_5 is .Some(l) {
+        usage.context_window_used_tokens = opt_u64(l.clone(), "totalTokens") ?? 0
+    }
+    usage.context_window_max_tokens = opt_u64(token_usage.clone(), "modelContextWindow") ?? 0
+    usage
+}
+
+priv fn codex_window_label(minutes: u64, has: bool, fallback: str) -> str {
+    if has {
+        if minutes == 300 { return "5-hour".clone() }
+        if minutes == 10080 { return "Weekly".clone() }
+        if minutes > 0 && minutes % 1440 == 0 { return "${minutes / 1440}-day".clone() }
+        if minutes > 0 && minutes % 60 == 0 { return "${minutes / 60}-hour".clone() }
+    }
+    fallback.clone()
+}
+
+priv fn codex_windows_from_snapshot(prefix: str, snap: std.json.Cursor, windows: Vec<UsageWindow>) -> Vec<UsageWindow> {
+    let out = windows.clone()
+    for key in ["primary".clone(), "secondary".clone()] {
+        let found_6: Option<std.json.Cursor> = try { snap.clone().get_field(key.clone())? } catch { std.json.Bad { .. } => Option.None }
+        if found_6 is .Some(w) {
+            let minutes_opt = opt_u64(w.clone(), "windowDurationMins")
+            let minutes = minutes_opt ?? 0
+            let has = minutes_opt is .Some(_)
+            let limit_name = str_or(w.clone(), "limitName", "")
+            let base = codex_window_label(minutes, has, key.clone())
+            let label = if !prefix.is_empty() && !limit_name.is_empty() { "$limit_name $base".clone() } else { base.clone() }
+            out.push(UsageWindow {
+                id: "$prefix$key".clone(),
+                label: label.clone(),
+                used_percent: opt_f64(w.clone(), "usedPercent") ?? -1.0,
+                resets_at: epoch_iso(opt_i64(w.clone(), "resetsAt") ?? -1),
+                window_minutes: minutes,
+                has_window_minutes: has,
+            })
+        }
+    }
+    out
+}
+
+/// `account/rateLimits/read` result (or the push notification's `rateLimits`) → PlanUsage.
+pub fn codex_plan_usage_from(root: std.json.Cursor) -> PlanUsage {
+    let windows: Vec<UsageWindow> = []
+    let plan = "".clone()
+    let found_rl: Option<std.json.Cursor> = try { root.clone().get_field("rateLimits")? } catch { std.json.Bad { .. } => Option.None }
+    let found_7: Option<std.json.Cursor> = try { root.clone().get_field("rateLimitsByLimitId")? } catch { std.json.Bad { .. } => Option.None }
+    if found_7 is .Some(by_id) {
+        let fields: Vec<(str, str)> = []
+        let cur = by_id.clone()
+        while true {
+            let next = try { cur.next_field()? } catch { std.json.Bad { .. } => break }
+            if next is .Some(f) {
+                let key = std.text.from_utf8_lossy(f.key_raw.clone()).clone()
+                fields.push((key.clone(), raw_of(f.value.clone())))
+            } else {
+                break
+            }
+        }
+        let multi = fields.len() > 1
+        for entry in fields.clone() {
+            let snap_raw = std.bytes.of_str(entry.1.clone())
+            let snap = std.json.Cursor.new(snap_raw.view_of())
+            if plan.is_empty() { plan = str_or(snap.clone(), "planType", "") }
+            let prefix = if multi { "${entry.0}:".clone() } else { "".clone() }
+            windows = codex_windows_from_snapshot(prefix.clone(), snap.clone(), windows.clone())
+        }
+    } else if found_rl is .Some(snap) {
+        plan = str_or(snap.clone(), "planType", "")
+        windows = codex_windows_from_snapshot("".clone(), snap.clone(), windows.clone())
+    }
+    PlanUsage { provider: Provider.Codex, plan: plan.clone(), available: !windows.is_empty(), windows: windows.clone() }
+}
+
+pub fn codex_goal_from(goal: std.json.Cursor) -> Goal {
+    let raw_status = str_or(goal.clone(), "status", "")
+    let status = match raw_status.clone() {
+        "active" => GoalStatus.Active,
+        "paused" => GoalStatus.Paused,
+        "complete" => GoalStatus.Complete,
+        "usageLimited" => GoalStatus.Limited,
+        "budgetLimited" => GoalStatus.Limited,
+        "limited" => GoalStatus.Limited,
+        _ => GoalStatus.Blocked,
+    }
+    let known = raw_status == "active" || raw_status == "paused" || raw_status == "complete" || raw_status == "limited" || raw_status == "usageLimited" || raw_status == "budgetLimited" || raw_status == "blocked"
+    let budget_opt = opt_u64(goal.clone(), "tokenBudget")
+    Goal {
+        objective: str_or(goal.clone(), "objective", ""),
+        status: status,
+        reason: if known { "".clone() } else { "unknown Codex status: $raw_status".clone() },
+        rounds: 0,
+        tokens_used: opt_u64(goal.clone(), "tokensUsed") ?? 0,
+        token_budget: budget_opt ?? 0,
+        has_budget: budget_opt is .Some(_),
+        updated_at: epoch_iso(opt_i64(goal.clone(), "updatedAt") ?? -1),
+    }
+}
+
+// ------------------------------------------------------------ RPC transport
+
+priv struct RpcState {
+    pub next_id: u64 = 1
+}
+
+priv fn rpc_spawn(cwd: str) -> Result<std.sys.IoChild, str> needs { std.sys.Process } {
+    let cmd = std.sys.command("codex")
+    std.sys.arg(mut cmd, "app-server")
+    if !cwd.is_empty() {
+        std.sys.in_dir(mut cmd, cwd.clone())
+    }
+    let options = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Pipe, stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Capture, own_group: true, reset_sigpipe: false }
+    let spawned = try { std.sys.spawn_io(cmd.clone(), options)? } catch { std.sys.IoError { .. } => return .Err("codex CLI not found or not runnable (install codex, then run `codex login`)".clone()) }
+    .Ok(spawned)
+}
+
+priv fn rpc_send(mut child: std.sys.IoChild, line: str) -> () needs { std.sys.Process } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(line.clone())
+    bytes.push('\n')
+    child.write_all(bytes.view_of())?
+}
+
+priv fn rpc_read_line(mut child: std.sys.IoChild, mut buf: Vec<u8>) -> Option<str> needs { std.sys.Process } {
+    let idx: u64 = 0
+    while idx < buf.len() {
+        if (buf.get_cloned(idx) ?? 0) == '\n' {
+            let line = std.text.from_utf8_lossy(buf.slice(0, idx)).clone()
+            let rest = buf.slice(idx + 1, buf.len())
+            buf.clear()
+            for b in rest.clone() { buf.push(b.clone()) }
+            let trimmed = line.trim().clone()
+            if trimmed.is_empty() {
+                idx = 0
+                continue
+            }
+            return .Some(trimmed.clone())
+        }
+        idx += 1
+    }
+    let tmp = std.bytes.Bytes.new()
+    let n = try { child.read_stdout_within(mut tmp, 250000000)? } catch { std.sys.IoError { .. } => return .None }
+    if n == 0 { return .None }
+    for b in tmp.view_of().clone() { buf.push(b.clone()) }
+    .None
+}
+
+priv fn rpc_request(
+    mut child: std.sys.IoChild,
+    mut buf: Vec<u8>,
+    mut pending: Vec<str>,
+    mut counter: RpcState,
+    method: str,
+    params_json: str,
+) -> Result<str, str> needs { std.sys.Process, std.sys.Clock } {
+    let id = counter.next_id
+    counter.next_id += 1
+    let line = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"${jesc(method.clone())}\",\"params\":$params_json}".clone()
+    let _sent = try { rpc_send(mut child, line.clone())? } catch { std.sys.IoError { .. } => return .Err("codex $method: app-server write failed".clone()) }
+    let deadline = std.sys.Clock.now() + 120000000000
+    while std.sys.Clock.now() < deadline {
+        // Scan buffered lines for our response (notifications may precede it).
+        let scan_idx: u64 = 0
+        let found_line = "".clone()
+        while scan_idx < pending.len() {
+            let cand = pending.get_cloned(scan_idx) ?? "".clone()
+            let raw_cand = std.bytes.of_str(cand.clone())
+            let c = std.json.Cursor.new(raw_cand.view_of())
+            if !cur_has_method(c.clone()) && opt_i64(c.clone(), "id") == .Some(id.to_i64()) {
+                found_line = cand.clone()
+                break
+            }
+            scan_idx += 1
+        }
+        if !found_line.is_empty() {
+            let kept: Vec<str> = []
+            let ki: u64 = 0
+            while ki < pending.len() {
+                let entry = pending.get_cloned(ki) ?? "".clone()
+                if ki != scan_idx { kept.push(entry.clone()) }
+                ki += 1
+            }
+            pending = kept
+            let raw_found = std.bytes.of_str(found_line.clone())
+            let fc = std.json.Cursor.new(raw_found.view_of())
+            let err_found: Option<std.json.Cursor> = try { fc.clone().get_field("error")? } catch { std.json.Bad { .. } => Option.None }
+            if err_found is .Some(err) {
+                return .Err("codex $method: ${str_or(err.clone(), "message", "error")}".clone())
+            }
+            return .Ok(found_line.clone())
+        }
+        match rpc_read_line(mut child, mut buf) {
+            .Some(text) => {
+                pending.push(text.clone())
+            },
+            .None => {
+                let exited_now: Option<std.sys.Exit> = try { child.try_wait()? } catch { std.sys.IoError { .. } => Option.None }
+                if exited_now is .Some(_) {
+                    return .Err("codex $method: app-server exited".clone())
+                }
+            },
+        }
+    }
+    .Err("codex $method: timed out after 120s".clone())
+}
+
+priv fn cur_has_method(c: std.json.Cursor) -> bool {
+    opt_str(c.clone(), "method") is .Some(_)
+}
+
+priv fn rpc_handshake(mut child: std.sys.IoChild, mut buf: Vec<u8>, mut pending: Vec<str>, mut counter: RpcState) -> Result<bool, str> needs { std.sys.Process, std.sys.Clock } {
+    let init = rpc_request(mut child, mut buf, mut pending, mut counter, "initialize", "{\"clientInfo\":{\"name\":\"agentkit\",\"title\":\"AgentKit\",\"version\":\"0.2.0\"},\"capabilities\":{\"experimentalApi\":true,\"requestAttestation\":false}}")
+    match init {
+        .Ok(_) => {
+            let _sent = try { rpc_send(mut child, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")? } catch { std.sys.IoError { .. } => () }
+            .Ok(true)
+        },
+        .Err(e) => .Err(e.clone()),
+    }
+}
+
+priv fn rpc_close(move child: std.sys.IoChild) needs { std.sys.Process } {
+    // Graceful first: codex app-server daemonizes out of its process group,
+    // so abort alone leaves it holding the thread writer lock. Closing
+    // stdin lets it exit on EOF; abort only if it ignores that.
+    child.close_stdin()
+    let exited: Option<std.sys.Exit> = try { child.wait_within(2000000000)? } catch { std.sys.IoError { .. } => Option.None }
+    match exited {
+        .Some(_) => {
+            let _closed = try { std.sys.IoChild.close(move child)? } catch { std.sys.IoError { .. } => std.sys.Output { status: std.sys.Exit.Unknown, stdout: "".clone(), stderr: "".clone() } }
+        },
+        .None => {
+            std.sys.IoChild.abort(move child)
+        },
+    }
+}
+
+// ------------------------------------------------------------ params builders
+
+priv fn codex_mcp_config_json(servers: Vec<McpServerConfig>, exclusive: bool, cwd_home: str) -> str needs { std.sys.Fs } {
+    if servers.is_empty() && !exclusive { return "".clone() }
+    let configured: Vec<str> = []
+    let home = if cwd_home.is_empty() { "".clone() } else { cwd_home.clone() }
+    if !home.is_empty() {
+        for s in read_codex_toml_servers(home.clone()) { configured.push(s.clone()) }
+    }
+    let entries: Vec<str> = []
+    if exclusive {
+        for name in configured.clone() {
+            entries.push("\"${jesc(name.clone())}\":{\"enabled\":false}".clone())
+        }
+    }
+    for srv in servers.clone() {
+        if configured.contains(srv.name.clone()) && exclusive {
+            continue
+        }
+        let out_name = if configured.contains(srv.name.clone()) { "${srv.name}-hub".clone() } else { srv.name.clone() }
+        if srv.kind == McpTransportKind.Stdio {
+            let args_json = string_array_json(srv.args.clone())
+            entries.push("\"${jesc(out_name.clone())}\":{\"command\":\"${jesc(srv.command.clone())}\",\"args\":$args_json}".clone())
+        } else {
+            entries.push("\"${jesc(out_name.clone())}\":{\"url\":\"${jesc(srv.url.clone())}\"}".clone())
+        }
+    }
+    "{${std.text.join(entries.clone(), ",")}}".clone()
+}
+
+priv fn string_array_json(items: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for item in items.clone() { parts.push("\"${jesc(item.clone())}\"".clone()) }
+    "[${std.text.join(parts.clone(), ",")}]".clone()
+}
+
+priv fn read_codex_toml_servers(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    let path = std.path.join(std.path.join(home.clone(), ".codex"), "config.toml")
+    let raw = try { std.sys.Fs.read_text(path.clone())? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "".clone() }
+    for s in read_codex_toml(raw.clone()) {
+        if !names.contains(s.name.clone()) { names.push(s.name.clone()) }
+    }
+    names
+}
+
+priv fn codex_thread_params(cfg: CodexTurnConfig) -> str needs { std.sys.Fs, std.sys.Env } {
+    let (approval, sandbox, _policy) = codex_preset(cfg.mode_id.clone())
+    let parts: Vec<str> = []
+    parts.push("\"cwd\":\"${jesc(cfg.cwd.clone())}\"".clone())
+    parts.push("\"approvalPolicy\":\"$approval\"".clone())
+    parts.push("\"sandbox\":\"$sandbox\"".clone())
+    if !cfg.model.is_empty() { parts.push("\"model\":\"${jesc(cfg.model.clone())}\"".clone()) }
+    if !cfg.base_instructions.is_empty() { parts.push("\"baseInstructions\":\"${jesc(cfg.base_instructions.clone())}\"".clone()) }
+    if !cfg.system_prompt.is_empty() { parts.push("\"developerInstructions\":\"${jesc(cfg.system_prompt.clone())}\"".clone()) }
+    let home = home_dir_string()
+    let mcp = codex_mcp_config_json(cfg.hub_servers.clone(), cfg.mcp_exclusive, home.clone())
+    let config_parts: Vec<str> = []
+    if !cfg.thinking.is_empty() { config_parts.push("\"model_reasoning_effort\":\"${jesc(cfg.thinking.clone())}\"".clone()) }
+    if !mcp.is_empty() { config_parts.push("\"mcp_servers\":$mcp".clone()) }
+    if !config_parts.is_empty() { parts.push("\"config\":{${std.text.join(config_parts.clone(), ",")}}".clone()) }
+    if cfg.ephemeral { parts.push("\"ephemeral\":true".clone()) }
+    "{${std.text.join(parts.clone(), ",")}}".clone()
+}
+
+priv fn home_dir_string() -> str needs { std.sys.Env } {
+    std.sys.Env.var("HOME") ?? "".clone()
+}
+
+priv fn codex_input_json(prompt: Prompt) -> str needs { std.sys.Fs } {
+    let blocks: Vec<str> = []
+    blocks.push("{\"type\":\"text\",\"text\":\"${jesc(prompt.text.clone())}\",\"text_elements\":[]}".clone())
+    for path in prompt.image_paths.clone() {
+        let bytes: Vec<u8> = try { std.sys.Fs.read(path.clone())? } catch { std.sys.IoError { .. } => [] }
+        if bytes.is_empty() { continue }
+        let mime = mime_for_path(path.clone())
+        blocks.push("{\"type\":\"image\",\"url\":\"data:$mime;base64,${base64_of(bytes.clone())}\"}".clone())
+    }
+    "[${std.text.join(blocks.clone(), ",")}]".clone()
+}
+
+priv fn mime_for_path(path: str) -> str {
+    let lower = lower_ascii(path.clone())
+    if lower.ends_with(".png") { "image/png".clone() }
+    else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { "image/jpeg".clone() }
+    else if lower.ends_with(".gif") { "image/gif".clone() }
+    else if lower.ends_with(".webp") { "image/webp".clone() }
+    else if lower.ends_with(".svg") { "image/svg+xml".clone() }
+    else { "application/octet-stream".clone() }
+}
+
+// ------------------------------------------------------------ turn execution
+
+pub struct StreamTurnResult {
+    pub events: Vec<AgentEvent> = []
+    pub status: RunStatus = RunStatus.Completed
+    pub final_text: str = ""
+    pub error: str = ""
+    pub usage: Usage = Usage {}
+    pub new_session_id: str = ""
+}
+
+priv struct CodexTurn {
+    pub events: Vec<AgentEvent> = []
+    pub streamed: Vec<str> = []
+    pub tools_seen: Vec<ToolCall> = []
+    pub last_usage: Usage = Usage {}
+    pub has_usage: bool = false
+    pub turn_base_in: i64 = -1
+    pub turn_base_out: i64 = -1
+    pub turn_id: str = ""
+    pub started_emitted: bool = false
+    pub done: bool = false
+    pub status: RunStatus = RunStatus.Completed
+    pub error: str = ""
+    pub last_final: str = ""
+}
+
+priv fn codex_emit(mut st: CodexTurn, event: AgentEvent) {
+    st.events.push(event.clone())
+}
+
+priv fn codex_emit_item(mut st: CodexTurn, item: TimelineItem, turn_id: str) {
+    st.events.push(AgentEvent.Timeline { provider: Provider.Codex, item: item.clone(), turn_id: turn_id.clone(), timestamp: "".clone() })
+}
+
+priv fn codex_decision_string(response: PermissionResponse) -> str {
+    if response.behavior == "deny" {
+        if response.interrupt { "cancel".clone() } else { "decline".clone() }
+    } else if response.action_id == "always" {
+        "acceptForSession".clone()
+    } else {
+        "accept".clone()
+    }
+}
+
+priv fn codex_answers_wire(answers_json: str) -> str {
+    if answers_json.trim().is_empty() { return "{\"answers\":{}}".clone() }
+    let entries: Vec<str> = []
+    let answers_raw = std.bytes.of_str(answers_json.clone())
+    let cur = std.json.Cursor.new(answers_raw.view_of())
+    while true {
+        let next = try { cur.next_field()? } catch { std.json.Bad { .. } => break }
+        if next is .None { break }
+        let f = next ?? std.json.Field { key_raw: [], value: cur.clone() }
+        let qid = std.text.from_utf8_lossy(f.key_raw.clone()).clone()
+        let value = f.value.clone()
+        let answers: Vec<str> = []
+        let single = try { value.as_str()? } catch { std.json.Bad { .. } => "".clone() }
+        if !single.is_empty() {
+            answers.push(single.clone())
+        } else {
+            let i: u64 = 0
+            while arr_at(value.clone(), i) is .Some(elem) {
+                answers.push(try { elem.as_str()? } catch { std.json.Bad { .. } => "".clone() })
+                i += 1
+            }
+        }
+        entries.push("\"${jesc(qid.clone())}\":{\"answers\":${string_array_json(answers.clone())}}".clone())
+    }
+    "{\"answers\":{${std.text.join(entries.clone(), ",")}}}"
+}
+
+priv fn rpc_send_result(mut child: std.sys.IoChild, req_id_raw: str, result_json: str) -> () needs { std.sys.Process } fails { std.sys.IoError } {
+    rpc_send(mut child, "{\"jsonrpc\":\"2.0\",\"id\":$req_id_raw,\"result\":$result_json}".clone())?
+}
+
+priv fn rpc_send_error(mut child: std.sys.IoChild, req_id_raw: str, message: str) -> () needs { std.sys.Process } fails { std.sys.IoError } {
+    rpc_send(mut child, "{\"jsonrpc\":\"2.0\",\"id\":$req_id_raw,\"error\":{\"code\":-32000,\"message\":\"${jesc(message.clone())}\"}}".clone())?
+}
+
+priv fn permission_actions() -> Vec<PermissionAction> {
+    [
+        PermissionAction { id: "once".clone(), label: "Allow once".clone(), behavior: "allow".clone() },
+        PermissionAction { id: "always".clone(), label: "Allow for session".clone(), behavior: "allow".clone() },
+        PermissionAction { id: "deny".clone(), label: "Deny".clone(), behavior: "deny".clone() },
+    ]
+}
+
+priv fn cur_bool(c: std.json.Cursor, key: str) -> bool {
+    opt_bool(c.clone(), key.clone()) ?? false
+}
+
+priv fn codex_handle_server_request(
+    mut child: std.sys.IoChild,
+    mut st: CodexTurn,
+    method: str,
+    params: std.json.Cursor,
+    req_id_raw: str,
+    policy: Policy,
+    ask: PermissionRequest -> PermissionResponse,
+) -> () needs { std.sys.Process } fails { std.sys.IoError } {
+    if method == "item/commandExecution/requestApproval" {
+        let rid = str_or(params.clone(), "approvalId", "")
+        if rid.is_empty() { rid = str_or(params.clone(), "itemId", "") }
+        let command = str_or(params.clone(), "command", "")
+        let request = PermissionRequest {
+            id: rid.clone(),
+            provider: Provider.Codex,
+            kind: PermissionKind.Tool,
+            name: "shell".clone(),
+            title: if command.is_empty() { "Run command".clone() } else { "Run: $command".clone() },
+            description: str_or(params.clone(), "reason", ""),
+            detail: .Some(ToolDetail.Shell { command: command.clone(), cwd: str_or(params.clone(), "cwd", ""), output: "".clone(), exit_code: -1 }),
+            questions: [],
+            actions: permission_actions(),
+        }
+        codex_emit(mut st, AgentEvent.PermissionRequested { provider: Provider.Codex, request: request.clone(), turn_id: str_or(params.clone(), "turnId", "") })
+        let answer = resolve_permission(policy.clone(), ask, request.clone())
+        codex_emit(mut st, AgentEvent.PermissionResolved { provider: Provider.Codex, request_id: rid.clone(), response: answer.clone() })
+        rpc_send_result(mut child, req_id_raw.clone(), "{\"decision\":\"${codex_decision_string(answer.clone())}\"}")?
+        return
+    }
+    if method == "item/fileChange/requestApproval" {
+        let rid = str_or(params.clone(), "itemId", "")
+        let detail: Option<ToolDetail> = .None
+        for tc in st.tools_seen.clone() {
+            if tc.call_id == rid { detail = .Some(tc.detail.clone()) }
+        }
+        let request = PermissionRequest {
+            id: rid.clone(),
+            provider: Provider.Codex,
+            kind: PermissionKind.Tool,
+            name: "apply_patch".clone(),
+            title: "Apply file changes".clone(),
+            description: str_or(params.clone(), "reason", ""),
+            detail: detail.clone(),
+            questions: [],
+            actions: permission_actions(),
+        }
+        codex_emit(mut st, AgentEvent.PermissionRequested { provider: Provider.Codex, request: request.clone(), turn_id: str_or(params.clone(), "turnId", "") })
+        let answer = resolve_permission(policy.clone(), ask, request.clone())
+        codex_emit(mut st, AgentEvent.PermissionResolved { provider: Provider.Codex, request_id: rid.clone(), response: answer.clone() })
+        rpc_send_result(mut child, req_id_raw.clone(), "{\"decision\":\"${codex_decision_string(answer.clone())}\"}")?
+        return
+    }
+    if method == "item/tool/requestUserInput" {
+        let rid = str_or(params.clone(), "itemId", "")
+        let questions: Vec<Question> = []
+        let found_10: Option<std.json.Cursor> = try { params.clone().get_field("questions")? } catch { std.json.Bad { .. } => Option.None }
+        if found_10 is .Some(qs) {
+            let i: u64 = 0
+            while arr_at(qs.clone(), i) is .Some(q) {
+                let options: Vec<QuestionOption> = []
+                let found_11: Option<std.json.Cursor> = try { q.clone().get_field("options")? } catch { std.json.Bad { .. } => Option.None }
+                if found_11 is .Some(opts) {
+                    let j: u64 = 0
+                    while arr_at(opts.clone(), j) is .Some(o) {
+                        options.push(QuestionOption { label: str_or(o.clone(), "label", ""), description: str_or(o.clone(), "description", "") })
+                        j += 1
+                    }
+                }
+                questions.push(Question {
+                    id: str_or(q.clone(), "id", ""),
+                    header: str_or(q.clone(), "header", ""),
+                    question: str_or(q.clone(), "question", ""),
+                    options: options.clone(),
+                    multi_select: false,
+                    allow_other: cur_bool(q.clone(), "isOther"),
+                })
+                i += 1
+            }
+        }
+        let request = PermissionRequest {
+            id: rid.clone(),
+            provider: Provider.Codex,
+            kind: PermissionKind.Question,
+            name: "request_user_input".clone(),
+            title: "".clone(),
+            description: "".clone(),
+            detail: .None,
+            questions: questions.clone(),
+            actions: [],
+        }
+        codex_emit(mut st, AgentEvent.PermissionRequested { provider: Provider.Codex, request: request.clone(), turn_id: str_or(params.clone(), "turnId", "") })
+        let answer = resolve_permission(policy.clone(), ask, request.clone())
+        codex_emit(mut st, AgentEvent.PermissionResolved { provider: Provider.Codex, request_id: rid.clone(), response: answer.clone() })
+        let result = if answer.behavior == "deny" { "{\"answers\":{}}".clone() } else { codex_answers_wire(answer.answers_json.clone()) }
+        rpc_send_result(mut child, req_id_raw.clone(), result.clone())?
+        return
+    }
+    if method == "mcpServer/elicitation/request" {
+        rpc_send_result(mut child, req_id_raw.clone(), "{\"action\":\"decline\",\"content\":null,\"_meta\":null}")?
+        return
+    }
+    rpc_send_error(mut child, req_id_raw.clone(), "agentkit codex capsule does not handle $method".clone())?
+}
+
+priv fn codex_handle_item(mut st: CodexTurn, params: std.json.Cursor, turn_id: str, started: bool) {
+    let found_12: Option<std.json.Cursor> = try { params.clone().get_field("item")? } catch { std.json.Bad { .. } => Option.None }
+    if found_12 is .Some(item) {
+        let kind = str_or(item.clone(), "type", "")
+        let item_id = str_or(item.clone(), "id", "")
+        if kind == "userMessage" && started { return }
+        if (kind == "agentMessage" || kind == "reasoning") && (started || st.streamed.contains(item_id.clone())) { return }
+        if codex_map_item(item.clone()) is .Some(mapped) {
+            if mapped is .ToolCall(tc) {
+                st.tools_seen.push(tc.clone())
+            }
+            if mapped is .AssistantMessage { text, .. } {
+                st.last_final = text.clone()
+            }
+            codex_emit_item(mut st, mapped.clone(), turn_id.clone())
+        }
+    }
+}
+
+priv fn codex_handle_notification(mut st: CodexTurn, method: str, params: std.json.Cursor) {
+    let turn_id = str_or(params.clone(), "turnId", "")
+    match method.clone() {
+        "turn/started" => {
+            let found_13: Option<std.json.Cursor> = try { params.clone().get_field("turn")? } catch { std.json.Bad { .. } => Option.None }
+            if found_13 is .Some(t) {
+                let tid = str_or(t.clone(), "id", "")
+                if !tid.is_empty() && st.turn_id.is_empty() { st.turn_id = tid.clone() }
+                if !st.started_emitted {
+                    st.started_emitted = true
+                    codex_emit(mut st, AgentEvent.TurnStarted { provider: Provider.Codex, turn_id: tid.clone() })
+                }
+            }
+        },
+        "item/agentMessage/delta" => {
+            let item_id = str_or(params.clone(), "itemId", "")
+            if !st.streamed.contains(item_id.clone()) { st.streamed.push(item_id.clone()) }
+            let text = str_or(params.clone(), "delta", "")
+            st.last_final = "${st.last_final}$text".clone()
+            codex_emit_item(mut st, TimelineItem.AssistantMessage { text: text.clone(), message_id: item_id.clone() }, turn_id.clone())
+        },
+        "item/reasoning/summaryTextDelta" => {
+            let item_id = str_or(params.clone(), "itemId", "")
+            if !st.streamed.contains(item_id.clone()) { st.streamed.push(item_id.clone()) }
+            codex_emit_item(mut st, TimelineItem.Reasoning { text: str_or(params.clone(), "delta", "") }, turn_id.clone())
+        },
+        "item/reasoning/textDelta" => {
+            let item_id = str_or(params.clone(), "itemId", "")
+            if !st.streamed.contains(item_id.clone()) { st.streamed.push(item_id.clone()) }
+            codex_emit_item(mut st, TimelineItem.Reasoning { text: str_or(params.clone(), "delta", "") }, turn_id.clone())
+        },
+        "item/started" => codex_handle_item(mut st, params.clone(), turn_id.clone(), true),
+        "item/completed" => codex_handle_item(mut st, params.clone(), turn_id.clone(), false),
+        "turn/plan/updated" => {
+            let items: Vec<TodoItem> = []
+            let found_14: Option<std.json.Cursor> = try { params.clone().get_field("plan")? } catch { std.json.Bad { .. } => Option.None }
+            if found_14 is .Some(plan) {
+                let i: u64 = 0
+                while arr_at(plan.clone(), i) is .Some(step) {
+                    let raw = str_or(step.clone(), "status", "")
+                    let status = if raw == "completed" { "completed".clone() } else if raw == "inProgress" { "in_progress".clone() } else { "pending".clone() }
+                    items.push(TodoItem { text: str_or(step.clone(), "step", ""), status: status.clone() })
+                    i += 1
+                }
+            }
+            codex_emit_item(mut st, TimelineItem.Todo { items: items.clone() }, turn_id.clone())
+        },
+        "thread/tokenUsage/updated" => {
+            let found_15: Option<std.json.Cursor> = try { params.clone().get_field("tokenUsage")? } catch { std.json.Bad { .. } => Option.None }
+            if found_15 is .Some(tu) {
+                let usage = codex_usage_from(tu.clone())
+                let total_in: i64 = -1
+                let total_out: i64 = -1
+                let last_in: i64 = 0
+                let last_out: i64 = 0
+                let found_16: Option<std.json.Cursor> = try { tu.clone().get_field("total")? } catch { std.json.Bad { .. } => Option.None }
+                if found_16 is .Some(t) {
+                    total_in = opt_i64(t.clone(), "inputTokens") ?? -1
+                    total_out = opt_i64(t.clone(), "outputTokens") ?? -1
+                }
+                let found_17: Option<std.json.Cursor> = try { tu.clone().get_field("last")? } catch { std.json.Bad { .. } => Option.None }
+                if found_17 is .Some(l) {
+                    last_in = opt_i64(l.clone(), "inputTokens") ?? 0
+                    last_out = opt_i64(l.clone(), "outputTokens") ?? 0
+                }
+                if st.turn_base_in < 0 {
+                    if total_in >= 0 {
+                        st.turn_base_in = total_in - last_in
+                        st.turn_base_out = total_out - last_out
+                    } else {
+                        st.turn_base_in = 0
+                        st.turn_base_out = 0
+                    }
+                }
+                if total_in >= 0 {
+                    let ti = total_in - st.turn_base_in
+                    let to = total_out - st.turn_base_out
+                    usage.turn_input_tokens = if ti > 0 { ti.to_u64() } else { 0 }
+                    usage.turn_output_tokens = if to > 0 { to.to_u64() } else { 0 }
+                }
+                st.last_usage = usage.clone()
+                st.has_usage = true
+                codex_emit(mut st, AgentEvent.UsageChanged { provider: Provider.Codex, usage: usage.clone(), turn_id: turn_id.clone() })
+            }
+        },
+        "account/rateLimits/updated" => {
+            let found_18: Option<std.json.Cursor> = try { params.clone().get_field("rateLimits")? } catch { std.json.Bad { .. } => Option.None }
+            if found_18 is .Some(rl) {
+                let usage = codex_plan_usage_from(rl.clone())
+                codex_emit(mut st, AgentEvent.PlanUsagePushed { provider: Provider.Codex, usage: usage.clone() })
+            }
+        },
+        "thread/compacted" => {
+            codex_emit_item(mut st, TimelineItem.Compaction { status: "completed".clone() }, turn_id.clone())
+        },
+        "thread/goal/updated" => {
+            let goal: Option<Goal> = .None
+            let found_19: Option<std.json.Cursor> = try { params.clone().get_field("goal")? } catch { std.json.Bad { .. } => Option.None }
+            if found_19 is .Some(g) {
+                goal = .Some(codex_goal_from(g.clone()))
+            }
+            codex_emit(mut st, AgentEvent.GoalUpdated { provider: Provider.Codex, goal: goal.clone(), turn_id: turn_id.clone() })
+        },
+        "thread/goal/cleared" => {
+            codex_emit(mut st, AgentEvent.GoalUpdated { provider: Provider.Codex, goal: .None, turn_id: "".clone() })
+        },
+        "error" => {
+            if !cur_bool(params.clone(), "willRetry") {
+                let message = "".clone()
+                let found_20: Option<std.json.Cursor> = try { params.clone().get_field("error")? } catch { std.json.Bad { .. } => Option.None }
+                if found_20 is .Some(e) {
+                    message = str_or(e.clone(), "message", "")
+                    if message.is_empty() { message = raw_of(e.clone()) }
+                }
+                codex_emit_item(mut st, TimelineItem.Error { message: message.clone() }, turn_id.clone())
+            }
+        },
+        "turn/completed" => {
+            let found_21: Option<std.json.Cursor> = try { params.clone().get_field("turn")? } catch { std.json.Bad { .. } => Option.None }
+            if found_21 is .Some(t) {
+                let tid = str_or(t.clone(), "id", "")
+                if st.turn_id.is_empty() { st.turn_id = tid.clone() }
+                let status = str_or(t.clone(), "status", "")
+                st.done = true
+                if status == "completed" {
+                    st.status = RunStatus.Completed
+                    codex_emit(mut st, AgentEvent.TurnCompleted { provider: Provider.Codex, turn_id: tid.clone(), usage: st.last_usage.clone() })
+                } else if status == "interrupted" {
+                    st.status = RunStatus.Canceled
+                    codex_emit(mut st, AgentEvent.TurnCanceled { provider: Provider.Codex, turn_id: tid.clone(), reason: "interrupted".clone() })
+                } else {
+                    st.status = RunStatus.Failed
+                    let err = "turn failed".clone()
+                    let found_22: Option<std.json.Cursor> = try { t.clone().get_field("error")? } catch { std.json.Bad { .. } => Option.None }
+                    if found_22 is .Some(e) {
+                        err = str_or(e.clone(), "message", "")
+                        if err.is_empty() { err = raw_of(e.clone()) }
+                    }
+                    st.error = err.clone()
+                    codex_emit(mut st, AgentEvent.TurnFailed { provider: Provider.Codex, turn_id: tid.clone(), error: err.clone() })
+                }
+            }
+        },
+        _ => {}
+    }
+}
+
+priv fn codex_dispatch_line(
+    mut child: std.sys.IoChild,
+    mut st: CodexTurn,
+    line: str,
+    policy: Policy,
+    ask: PermissionRequest -> PermissionResponse,
+) -> () needs { std.sys.Process } fails { std.sys.IoError } {
+    let raw = std.bytes.of_str(line.clone())
+    let c = std.json.Cursor.new(raw.view_of())
+    let method = str_or(c.clone(), "method", "")
+    if method.is_empty() { return }
+    let params_found: Option<std.json.Cursor> = try { c.clone().get_field("params")? } catch { std.json.Bad { .. } => Option.None }
+    let params: std.json.Cursor = match params_found {
+        .Some(pf) => pf.clone(),
+        .None => c.clone(),
+    }
+    let found_23: Option<std.json.Cursor> = try { c.clone().get_field("id")? } catch { std.json.Bad { .. } => Option.None }
+    if found_23 is .Some(id_cursor) {
+        let id_raw = raw_of(id_cursor.clone())
+        codex_handle_server_request(mut child, mut st, method.clone(), params.clone(), id_raw.clone(), policy.clone(), ask)?
+        return
+    }
+    codex_handle_notification(mut st, method.clone(), params.clone())
+}
+
+priv fn codex_fast_tier_from_models(models: std.json.Cursor, model: str) -> str {
+    let fallback = "".clone()
+    let i: u64 = 0
+    while arr_at(models.clone(), i) is .Some(entry) {
+        let entry_model = str_or(entry.clone(), "model", "")
+        let entry_id = str_or(entry.clone(), "id", "")
+        let is_default: bool = opt_bool(entry.clone(), "isDefault") ?? false
+        let tier = "".clone()
+        let found_24: Option<std.json.Cursor> = try { entry.clone().get_field("serviceTiers")? } catch { std.json.Bad { .. } => Option.None }
+        if found_24 is .Some(tiers) {
+            let j: u64 = 0
+            while arr_at(tiers.clone(), j) is .Some(t) {
+                let tname = lower_ascii(str_or(t.clone(), "name", ""))
+                let tid = str_or(t.clone(), "id", "")
+                if tname == "fast" || tid == "fast" { tier = tid.clone() }
+                j += 1
+            }
+        }
+        let wanted = if model.is_empty() { is_default } else { entry_model == model || entry_id == model }
+        if wanted && !tier.is_empty() { return tier.clone() }
+        if fallback.is_empty() && !tier.is_empty() { fallback = tier.clone() }
+        i += 1
+    }
+    fallback.clone()
+}
+
+pub fn codex_execute_turn(
+    cfg: CodexTurnConfig,
+    prompt: Prompt,
+    message_id: str,
+    policy: Policy,
+    ask: PermissionRequest -> PermissionResponse,
+) -> StreamTurnResult needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let child = match rpc_spawn(cfg.cwd.clone()) {
+        .Ok(c) => c,
+        .Err(e) => return StreamTurnResult { status: RunStatus.Failed, error: e.clone(), ..StreamTurnResult {} },
+    }
+    let buf: Vec<u8> = []
+    let pending: Vec<str> = []
+    let counter = RpcState {}
+    let handshake = rpc_handshake(mut child, mut buf, mut pending, mut counter)
+    if handshake is .Err(e) {
+        let err = handshake.err() ?? "".clone()
+        rpc_close(move child)
+        return StreamTurnResult { status: RunStatus.Failed, error: err.clone(), ..StreamTurnResult {} }
+    }
+    let thread_id = cfg.thread_id.clone()
+    let model = cfg.model.clone()
+    let effort = cfg.thinking.clone()
+    let thread_params = codex_thread_params(cfg.clone())
+    if thread_id.is_empty() {
+        let started = rpc_request(mut child, mut buf, mut pending, mut counter, "thread/start", thread_params.clone())
+        if started is .Err(e) {
+            let err = started.err() ?? "".clone()
+            rpc_close(move child)
+            return StreamTurnResult { status: RunStatus.Failed, error: err.clone(), ..StreamTurnResult {} }
+        }
+        let result_raw = std.bytes.of_str((started.ok() ?? "{}".clone()).clone())
+        let resp_cur = std.json.Cursor.new(result_raw.view_of())
+        let result_found: Option<std.json.Cursor> = try { resp_cur.clone().get_field("result")? } catch { std.json.Bad { .. } => Option.None }
+        let result: std.json.Cursor = match result_found {
+            .Some(r) => r.clone(),
+            .None => resp_cur.clone(),
+        }
+        let found_904: Option<std.json.Cursor> = try { result.clone().get_field("thread")? } catch { std.json.Bad { .. } => Option.None }
+        if found_904 is .Some(t) { thread_id = str_or(t.clone(), "id", "") }
+        if model.is_empty() { model = str_or(result.clone(), "model", "") }
+        if effort.is_empty() { effort = str_or(result.clone(), "reasoningEffort", "") }
+    } else {
+        let inner = thread_params[1..(thread_params.len() - 1)].clone()
+        let resume_params = if inner.is_empty() {
+            "{\"threadId\":\"${jesc(thread_id.clone())}\",\"excludeTurns\":true}".clone()
+        } else {
+            "{\"threadId\":\"${jesc(thread_id.clone())}\",\"excludeTurns\":true,$inner}".clone()
+        }
+        let resumed = rpc_request(mut child, mut buf, mut pending, mut counter, "thread/resume", resume_params.clone())
+        if resumed is .Err(e) {
+            let err = resumed.err() ?? "".clone()
+            rpc_close(move child)
+            return StreamTurnResult { status: RunStatus.Failed, error: err.clone(), ..StreamTurnResult {} }
+        }
+        let result_raw = std.bytes.of_str((resumed.ok() ?? "{}".clone()).clone())
+        let resp_cur = std.json.Cursor.new(result_raw.view_of())
+        let result_found: Option<std.json.Cursor> = try { resp_cur.clone().get_field("result")? } catch { std.json.Bad { .. } => Option.None }
+        let result: std.json.Cursor = match result_found {
+            .Some(r) => r.clone(),
+            .None => resp_cur.clone(),
+        }
+        let found_25: Option<std.json.Cursor> = try { result.clone().get_field("thread")? } catch { std.json.Bad { .. } => Option.None }
+        if found_25 is .Some(t) {
+            let new_id = str_or(t.clone(), "id", "")
+            if !new_id.is_empty() { thread_id = new_id.clone() }
+        }
+        if model.is_empty() { model = str_or(result.clone(), "model", "") }
+        if effort.is_empty() { effort = str_or(result.clone(), "reasoningEffort", "") }
+    }
+    let service_tier = if cfg.fast {
+        let models_resp = rpc_request(mut child, mut buf, mut pending, mut counter, "model/list", "{}")
+        if models_resp is .Ok(m) {
+            let models_raw = std.bytes.of_str((models_resp.ok() ?? "{}".clone()).clone())
+            let models_resp_cur = std.json.Cursor.new(models_raw.view_of())
+            let models_result_found: Option<std.json.Cursor> = try { models_resp_cur.clone().get_field("result")? } catch { std.json.Bad { .. } => Option.None }
+            let models_cur: std.json.Cursor = match models_result_found {
+                .Some(r) => r.clone(),
+                .None => models_resp_cur.clone(),
+            }
+            let data_found: Option<std.json.Cursor> = try { models_cur.clone().get_field("data")? } catch { std.json.Bad { .. } => Option.None }
+            let data: std.json.Cursor = match data_found {
+                .Some(df) => df.clone(),
+                .None => models_cur.clone(),
+            }
+            let tier = codex_fast_tier_from_models(data.clone(), model.clone())
+            if tier.is_empty() { "default".clone() } else { tier.clone() }
+        } else {
+            "default".clone()
+        }
+    } else {
+        "default".clone()
+    }
+    let preset = codex_preset(cfg.mode_id.clone())
+    let parts: Vec<str> = []
+    parts.push("\"threadId\":\"${jesc(thread_id.clone())}\"".clone())
+    parts.push("\"input\":${codex_input_json(prompt.clone())}".clone())
+    parts.push("\"cwd\":\"${jesc(cfg.cwd.clone())}\"".clone())
+    parts.push("\"approvalPolicy\":\"${preset.0}\"".clone())
+    parts.push("\"sandboxPolicy\":${preset.2}".clone())
+    if !model.is_empty() { parts.push("\"model\":\"${jesc(model.clone())}\"".clone()) }
+    if !effort.is_empty() { parts.push("\"effort\":\"${jesc(effort.clone())}\"".clone()) }
+    parts.push("\"serviceTier\":\"${jesc(service_tier.clone())}\"".clone())
+    if cfg.mode_id == "plan" && !model.is_empty() {
+        let effort_json = if effort.is_empty() { "null".clone() } else { "\"${jesc(effort.clone())}\"".clone() }
+        parts.push("\"collaborationMode\":{\"mode\":\"plan\",\"settings\":{\"model\":\"${jesc(model.clone())}\",\"reasoning_effort\":$effort_json,\"developer_instructions\":null}}".clone())
+    }
+    if cfg.structured {
+        parts.push("\"outputSchema\":{\"type\":\"object\"}".clone())
+    }
+    if !cfg.client_message_id.is_empty() {
+        parts.push("\"clientUserMessageId\":\"${jesc(cfg.client_message_id.clone())}\"".clone())
+    }
+    let turn_params = "{${std.text.join(parts.clone(), ",")}}".clone()
+    let turn_req_id = counter.next_id
+    counter.next_id += 1
+    let send_line = "{\"jsonrpc\":\"2.0\",\"id\":$turn_req_id,\"method\":\"turn/start\",\"params\":$turn_params}".clone()
+    let sent: bool = try { rpc_send(mut child, send_line.clone())?; true } catch { std.sys.IoError { .. } => false }
+    let st = CodexTurn {}
+    st.events.push(AgentEvent.Timeline { provider: Provider.Codex, item: TimelineItem.UserMessage { text: prompt.text.clone(), message_id: message_id.clone(), client_message_id: cfg.client_message_id.clone(), attachments: split_attachments(prompt.text.clone()).attachments.clone() }, turn_id: "".clone(), timestamp: "".clone() })
+    if !sent {
+        rpc_close(move child)
+        return StreamTurnResult { status: RunStatus.Failed, error: "codex turn/start: app-server write failed".clone(), new_session_id: thread_id.clone(), ..StreamTurnResult {} }
+    }
+    let initial_pending = pending.clone()
+    pending = []
+    for line in initial_pending.clone() {
+        let _d = try { codex_dispatch_line(mut child, mut st, line.clone(), policy.clone(), ask)? } catch { std.sys.IoError { .. } => () }
+    }
+    let empty_ticks: u64 = 0
+    while !st.done {
+        match rpc_read_line(mut child, mut buf) {
+            .Some(text) => {
+                empty_ticks = 0
+                let text_raw = std.bytes.of_str(text.clone())
+                let c = std.json.Cursor.new(text_raw.view_of())
+                let has_method = cur_has_method(c.clone())
+                let resp_id = opt_i64(c.clone(), "id")
+                if !has_method && resp_id == .Some(turn_req_id.to_i64()) {
+                    let result_found: Option<std.json.Cursor> = try { c.clone().get_field("result")? } catch { std.json.Bad { .. } => Option.None }
+                    let result_cur: std.json.Cursor = match result_found {
+                        .Some(rc) => rc.clone(),
+                        .None => c.clone(),
+                    }
+                    let turn_cur: Option<std.json.Cursor> = try { result_cur.clone().get_field("turn")? } catch { std.json.Bad { .. } => Option.None }
+                    let found_26: Option<std.json.Cursor> = try { c.clone().get_field("error")? } catch { std.json.Bad { .. } => Option.None }
+                    if found_26 is .Some(err) {
+                        st.status = RunStatus.Failed
+                        st.error = "codex turn/start: ${str_or(err.clone(), "message", "error")}".clone()
+                        st.done = true
+                    } else if turn_cur is .Some(t) {
+                        st.turn_id = str_or(t.clone(), "id", "")
+                    }
+                    if !st.turn_id.is_empty() && !st.started_emitted {
+                        st.started_emitted = true
+                        codex_emit(mut st, AgentEvent.TurnStarted { provider: Provider.Codex, turn_id: st.turn_id.clone() })
+                    }
+                } else if has_method {
+                    let _d = try { codex_dispatch_line(mut child, mut st, text.clone(), policy.clone(), ask)? } catch { std.sys.IoError { .. } => () }
+                }
+            },
+            .None => {
+                let exited_now: Option<std.sys.Exit> = try { child.try_wait()? } catch { std.sys.IoError { .. } => Option.None }
+                if exited_now is .Some(_) {
+                    empty_ticks += 1
+                    if empty_ticks > 3 && !st.done {
+                        st.status = RunStatus.Failed
+                        st.error = "codex app-server exited mid-turn".clone()
+                        st.done = true
+                    }
+                }
+            },
+        }
+    }
+    rpc_close(move child)
+    let final_text = if st.last_final.is_empty() { derive_final_text(st.events.clone()) } else { st.last_final.clone() }
+    StreamTurnResult {
+        events: st.events.clone(),
+        status: st.status.clone(),
+        final_text: final_text.clone(),
+        error: st.error.clone(),
+        usage: st.last_usage.clone(),
+        new_session_id: thread_id.clone(),
+    }
+}
+
+priv fn derive_final_text(events: Vec<AgentEvent>) -> str {
+    let items: Vec<TimelineItem> = []
+    for event in events.clone() {
+        if event is .Timeline { item, .. } {
+            items = append_timeline(items.clone(), with_attachments(item.clone()))
+        }
+    }
+    let out = "".clone()
+    for item in items.clone() {
+        if item is .AssistantMessage { text, .. } {
+            out = text.clone()
+        }
+    }
+    out.clone()
+}
+// ------------------------------------------------------------ operations
+
+priv fn codex_connect(cwd: str) -> Result<(std.sys.IoChild, Vec<u8>, Vec<str>, RpcState), str> needs { std.sys.Process, std.sys.Clock } {
+    let child = match rpc_spawn(cwd.clone()) {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let buf: Vec<u8> = []
+    let pending: Vec<str> = []
+    let counter = RpcState {}
+    match rpc_handshake(mut child, mut buf, mut pending, mut counter) {
+        .Ok(_) => .Ok((child, buf, pending, counter)),
+        .Err(e) => {
+            rpc_close(move child)
+            .Err(e.clone())
+        },
+    }
+}
+
+pub fn codex_catalog(cwd: str) -> ProviderCatalog needs { std.sys.Process, std.sys.Clock } {
+    let conn_t = match codex_connect(cwd.clone()) {
+        .Ok(v) => v,
+        .Err(_) => return ProviderCatalog { modes: codex_modes(), default_mode_id: "auto".clone(), ..ProviderCatalog {} },
+    }
+    let child = conn_t.0
+    let buf = conn_t.1
+    let pending = conn_t.2
+    let counter = conn_t.3
+    let resp = rpc_request(mut child, mut buf, mut pending, mut counter, "model/list", "{}")
+    let models: Vec<AgentModel> = []
+    if resp is .Ok(line) {
+        let line_text = resp.ok() ?? "".clone()
+        let raw = std.bytes.of_str(line_text.clone())
+        let rc = std.json.Cursor.new(raw.view_of())
+        let result_found: Option<std.json.Cursor> = try { rc.clone().get_field("result")? } catch { std.json.Bad { .. } => Option.None }
+        let result: std.json.Cursor = match result_found { .Some(r) => r.clone(), .None => rc.clone() }
+        let data_found: Option<std.json.Cursor> = try { result.clone().get_field("data")? } catch { std.json.Bad { .. } => Option.None }
+        if data_found is .Some(data) {
+            let i: u64 = 0
+            while arr_at(data.clone(), i) is .Some(entry) {
+                let hidden = opt_bool(entry.clone(), "hidden") ?? false
+                if !hidden {
+                    let model_id = str_or(entry.clone(), "model", "")
+                    if model_id.is_empty() { model_id = str_or(entry.clone(), "id", "") }
+                    let label = str_or(entry.clone(), "displayName", "")
+                    if label.is_empty() { label = model_id.clone() }
+                    let thinking: Vec<ThinkingOption> = []
+                    let efforts_found: Option<std.json.Cursor> = try { entry.clone().get_field("supportedReasoningEfforts")? } catch { std.json.Bad { .. } => Option.None }
+                    if efforts_found is .Some(efforts) {
+                        let j: u64 = 0
+                        while arr_at(efforts.clone(), j) is .Some(opt_entry) {
+                            let effort_id = str_or(opt_entry.clone(), "reasoningEffort", "")
+                            thinking.push(ThinkingOption {
+                                id: effort_id.clone(),
+                                label: effort_id.clone(),
+                                description: str_or(opt_entry.clone(), "description", ""),
+                                is_default: effort_id == str_or(entry.clone(), "defaultReasoningEffort", ""),
+                            })
+                            j += 1
+                        }
+                    }
+                    let tier = "".clone()
+                    let tiers_found: Option<std.json.Cursor> = try { entry.clone().get_field("serviceTiers")? } catch { std.json.Bad { .. } => Option.None }
+                    if tiers_found is .Some(tiers) {
+                        let tj: u64 = 0
+                        while arr_at(tiers.clone(), tj) is .Some(tier_entry) {
+                            let tname = lower_ascii(str_or(tier_entry.clone(), "name", ""))
+                            let tid = str_or(tier_entry.clone(), "id", "")
+                            if tname == "fast" || tid == "fast" { tier = tid.clone() }
+                            tj += 1
+                        }
+                    }
+                    models.push(AgentModel {
+                        provider: Provider.Codex,
+                        id: model_id.clone(),
+                        label: label.clone(),
+                        is_default: opt_bool(entry.clone(), "isDefault") ?? false,
+                        context_window_max_tokens: 0,
+                        source: "".clone(),
+                        thinking_options: thinking.clone(),
+                        default_thinking_option_id: str_or(entry.clone(), "defaultReasoningEffort", ""),
+                        supports_fast_mode: !tier.is_empty(),
+                        fast_mode_description: "".clone(),
+                    })
+                }
+                i += 1
+            }
+        }
+    }
+    rpc_close(move child)
+    ProviderCatalog { models: models.clone(), modes: codex_modes(), default_mode_id: "auto".clone() }
+}
+
+pub fn codex_plan_usage(cwd: str) -> PlanUsage needs { std.sys.Process, std.sys.Clock } {
+    let conn_t = match codex_connect(cwd.clone()) {
+        .Ok(v) => v,
+        .Err(_) => return PlanUsage { provider: Provider.Codex, available: false, ..PlanUsage {} },
+    }
+    let child = conn_t.0
+    let buf = conn_t.1
+    let pending = conn_t.2
+    let counter = conn_t.3
+    let resp = rpc_request(mut child, mut buf, mut pending, mut counter, "account/rateLimits/read", "{}")
+    let usage = PlanUsage { provider: Provider.Codex, available: false, ..PlanUsage {} }
+    if resp is .Ok(line) {
+        let line_text = resp.ok() ?? "".clone()
+        let raw = std.bytes.of_str(line_text.clone())
+        let rc = std.json.Cursor.new(raw.view_of())
+        let result_found: Option<std.json.Cursor> = try { rc.clone().get_field("result")? } catch { std.json.Bad { .. } => Option.None }
+        let result: std.json.Cursor = match result_found { .Some(r) => r.clone(), .None => rc.clone() }
+        usage = codex_plan_usage_from(result.clone())
+    }
+    rpc_close(move child)
+    usage
+}
+
+pub fn codex_list_sessions(cwd: str, query: str, limit: u64) -> Vec<SessionSummary> needs { std.sys.Process, std.sys.Clock } {
+    let conn_t = match codex_connect(cwd.clone()) {
+        .Ok(v) => v,
+        .Err(_) => return [],
+    }
+    let child = conn_t.0
+    let buf = conn_t.1
+    let pending = conn_t.2
+    let counter = conn_t.3
+    let params = "{\"limit\":${if limit == 0 { 50 } else { limit }}".clone()
+    if !cwd.is_empty() { params = "$params,\"cwd\":\"${jesc(cwd.clone())}\"".clone() }
+    if !query.is_empty() { params = "$params,\"searchTerm\":\"${jesc(query.clone())}\"".clone() }
+    params = "$params}".clone()
+    let resp = rpc_request(mut child, mut buf, mut pending, mut counter, "thread/list", params.clone())
+    let out: Vec<SessionSummary> = []
+    if resp is .Ok(line) {
+        let line_text = resp.ok() ?? "".clone()
+        let raw = std.bytes.of_str(line_text.clone())
+        let rc = std.json.Cursor.new(raw.view_of())
+        let result_found: Option<std.json.Cursor> = try { rc.clone().get_field("result")? } catch { std.json.Bad { .. } => Option.None }
+        let result: std.json.Cursor = match result_found { .Some(r) => r.clone(), .None => rc.clone() }
+        let data_found: Option<std.json.Cursor> = try { result.clone().get_field("data")? } catch { std.json.Bad { .. } => Option.None }
+        if data_found is .Some(data) {
+            let i: u64 = 0
+            while arr_at(data.clone(), i) is .Some(thread) {
+                let title = str_or(thread.clone(), "name", "")
+                if title.is_empty() { title = str_or(thread.clone(), "preview", "") }
+                let updated = opt_i64(thread.clone(), "updatedAt") ?? opt_i64(thread.clone(), "createdAt") ?? -1
+                out.push(SessionSummary {
+                    provider: Provider.Codex,
+                    session_id: str_or(thread.clone(), "id", ""),
+                    cwd: str_or(thread.clone(), "cwd", ""),
+                    title: title.clone(),
+                    updated_at: epoch_iso(updated),
+                })
+                i += 1
+            }
+        }
+    }
+    rpc_close(move child)
+    out
+}
+
+priv fn codex_read_thread(mut child: std.sys.IoChild, mut buf: Vec<u8>, mut pending: Vec<str>, mut counter: RpcState, thread_id: str) -> Result<str, str> needs { std.sys.Process, std.sys.Clock } {
+    rpc_request(mut child, mut buf, mut pending, mut counter, "thread/read", "{\"threadId\":\"${jesc(thread_id.clone())}\",\"includeTurns\":true}".clone())
+}
+
+pub fn codex_history(thread_id: str, cwd: str) -> Vec<TimelineItem> needs { std.sys.Process, std.sys.Clock } {
+    let conn_t = match codex_connect(cwd.clone()) {
+        .Ok(v) => v,
+        .Err(_) => return [],
+    }
+    let child = conn_t.0
+    let buf = conn_t.1
+    let pending = conn_t.2
+    let counter = conn_t.3
+    let resp = codex_read_thread(mut child, mut buf, mut pending, mut counter, thread_id.clone())
+    let out: Vec<TimelineItem> = []
+    if resp is .Ok(line) {
+        let line_text = resp.ok() ?? "".clone()
+        let raw = std.bytes.of_str(line_text.clone())
+        let rc = std.json.Cursor.new(raw.view_of())
+        let result_found: Option<std.json.Cursor> = try { rc.clone().get_field("result")? } catch { std.json.Bad { .. } => Option.None }
+        let result: std.json.Cursor = match result_found { .Some(r) => r.clone(), .None => rc.clone() }
+        let thread_found: Option<std.json.Cursor> = try { result.clone().get_field("thread")? } catch { std.json.Bad { .. } => Option.None }
+        if thread_found is .Some(thread) {
+            let turns_found: Option<std.json.Cursor> = try { thread.clone().get_field("turns")? } catch { std.json.Bad { .. } => Option.None }
+            if turns_found is .Some(turns) {
+                let i: u64 = 0
+                while arr_at(turns.clone(), i) is .Some(turn) {
+                    let items_found: Option<std.json.Cursor> = try { turn.clone().get_field("items")? } catch { std.json.Bad { .. } => Option.None }
+                    if items_found is .Some(items) {
+                        let j: u64 = 0
+                        while arr_at(items.clone(), j) is .Some(item) {
+                            if codex_map_item(item.clone()) is .Some(mapped) {
+                                out.push(mapped.clone())
+                            }
+                            j += 1
+                        }
+                    }
+                    i += 1
+                }
+            }
+        }
+    }
+    rpc_close(move child)
+    out
+}
+
+pub fn codex_archive(thread_id: str, cwd: str) -> Result<bool, str> needs { std.sys.Process, std.sys.Clock } {
+    let conn_t = match codex_connect(cwd.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let child = conn_t.0
+    let buf = conn_t.1
+    let pending = conn_t.2
+    let counter = conn_t.3
+    let resp = rpc_request(mut child, mut buf, mut pending, mut counter, "thread/archive", "{\"threadId\":\"${jesc(thread_id.clone())}\"}".clone())
+    rpc_close(move child)
+    match resp {
+        .Ok(_) => .Ok(true),
+        .Err(e) => .Err(e.clone()),
+    }
+}
+
+priv fn codex_find_turn_before(mut child: std.sys.IoChild, mut buf: Vec<u8>, mut pending: Vec<str>, mut counter: RpcState, thread_id: str, before_message_id: str) -> Result<Option<str>, str> needs { std.sys.Process, std.sys.Clock } {
+    let resp = codex_read_thread(mut child, mut buf, mut pending, mut counter, thread_id.clone())
+    if resp is .Err(e) { return .Err(resp.err() ?? "".clone()) }
+    let line_text = resp.ok() ?? "".clone()
+    let raw = std.bytes.of_str(line_text.clone())
+    let rc = std.json.Cursor.new(raw.view_of())
+    let result_found: Option<std.json.Cursor> = try { rc.clone().get_field("result")? } catch { std.json.Bad { .. } => Option.None }
+    let result: std.json.Cursor = match result_found { .Some(r) => r.clone(), .None => rc.clone() }
+    let thread_found: Option<std.json.Cursor> = try { result.clone().get_field("thread")? } catch { std.json.Bad { .. } => Option.None }
+    if thread_found is .None { return .Err("codex thread not found: $thread_id".clone()) }
+    let thread: std.json.Cursor = match thread_found {
+        .Some(tf) => tf.clone(),
+        .None => rc.clone(),
+    }
+    let turns_found: Option<std.json.Cursor> = try { thread.clone().get_field("turns")? } catch { std.json.Bad { .. } => Option.None }
+    if turns_found is .None { return .Err("codex thread has no turns".clone()) }
+    let turns: std.json.Cursor = match turns_found {
+        .Some(tf) => tf.clone(),
+        .None => rc.clone(),
+    }
+    let i: u64 = 0
+    let prev_turn_id = "".clone()
+    while arr_at(turns.clone(), i) is .Some(turn) {
+        let turn_id = str_or(turn.clone(), "id", "")
+        let items_found: Option<std.json.Cursor> = try { turn.clone().get_field("items")? } catch { std.json.Bad { .. } => Option.None }
+        if items_found is .Some(items) {
+            let j: u64 = 0
+            while arr_at(items.clone(), j) is .Some(item) {
+                if str_or(item.clone(), "type", "") == "userMessage" && str_or(item.clone(), "id", "") == before_message_id {
+                    if prev_turn_id.is_empty() {
+                        return .Err("nothing before the first message to fork; open a new session instead".clone())
+                    }
+                    return .Ok(.Some(prev_turn_id.clone()))
+                }
+                j += 1
+            }
+        }
+        prev_turn_id = turn_id.clone()
+        i += 1
+    }
+    .Err("codex message $before_message_id not found in thread".clone())
+}
+
+pub fn codex_fork_id(thread_id: str, cwd: str, mode_id: str, before_message_id: str) -> Result<str, str> needs { std.sys.Process, std.sys.Clock } {
+    let conn_t = match codex_connect(cwd.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let child = conn_t.0
+    let buf = conn_t.1
+    let pending = conn_t.2
+    let counter = conn_t.3
+    let last_turn_id = "".clone()
+    if !before_message_id.is_empty() {
+        let found = codex_find_turn_before(mut child, mut buf, mut pending, mut counter, thread_id.clone(), before_message_id.clone())
+        match found {
+            .Err(e) => {
+                rpc_close(move child)
+                return .Err(e.clone())
+            },
+            .Ok(maybe) => {
+                last_turn_id = maybe ?? "".clone()
+            },
+        }
+    }
+    let preset = codex_preset(mode_id.clone())
+    let params = "{\"threadId\":\"${jesc(thread_id.clone())}\"".clone()
+    if !last_turn_id.is_empty() { params = "$params,\"lastTurnId\":\"${jesc(last_turn_id.clone())}\"".clone() }
+    params = "$params,\"cwd\":\"${jesc(cwd.clone())}\",\"approvalPolicy\":\"${preset.0}\",\"sandbox\":\"${preset.1}\",\"excludeTurns\":true}".clone()
+    let resp = rpc_request(mut child, mut buf, mut pending, mut counter, "thread/fork", params.clone())
+    let out = "".clone()
+    let failure = "".clone()
+    if resp is .Ok(line) {
+        let line_text = resp.ok() ?? "".clone()
+        let raw = std.bytes.of_str(line_text.clone())
+        let rc = std.json.Cursor.new(raw.view_of())
+        let result_found: Option<std.json.Cursor> = try { rc.clone().get_field("result")? } catch { std.json.Bad { .. } => Option.None }
+        let result: std.json.Cursor = match result_found { .Some(r) => r.clone(), .None => rc.clone() }
+        let thread_found: Option<std.json.Cursor> = try { result.clone().get_field("thread")? } catch { std.json.Bad { .. } => Option.None }
+        if thread_found is .Some(t) { out = str_or(t.clone(), "id", "") }
+        if out.is_empty() { failure = "codex thread/fork: no thread id in response".clone() }
+    } else if resp is .Err(e) {
+        failure = resp.err() ?? "".clone()
+    }
+    rpc_close(move child)
+    if failure.is_empty() { .Ok(out.clone()) } else { .Err(failure.clone()) }
+}
+
+pub fn codex_rewind_id(thread_id: str, cwd: str, mode_id: str, user_text: str) -> Result<str, str> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let conn_t = match codex_connect(cwd.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let child = conn_t.0
+    let buf = conn_t.1
+    let pending = conn_t.2
+    let counter = conn_t.3
+    let resp = codex_read_thread(mut child, mut buf, mut pending, mut counter, thread_id.clone())
+    if resp is .Err(e) {
+        let err = resp.err() ?? "".clone()
+        rpc_close(move child)
+        return .Err(err.clone())
+    }
+    let line_text = resp.ok() ?? "".clone()
+    let raw = std.bytes.of_str(line_text.clone())
+    let rc = std.json.Cursor.new(raw.view_of())
+    let result_found: Option<std.json.Cursor> = try { rc.clone().get_field("result")? } catch { std.json.Bad { .. } => Option.None }
+    let result: std.json.Cursor = match result_found { .Some(r) => r.clone(), .None => rc.clone() }
+    let thread_found: Option<std.json.Cursor> = try { result.clone().get_field("thread")? } catch { std.json.Bad { .. } => Option.None }
+    if thread_found is .None {
+        rpc_close(move child)
+        return .Err("codex thread not found: $thread_id".clone())
+    }
+    let thread: std.json.Cursor = match thread_found {
+        .Some(tf) => tf.clone(),
+        .None => rc.clone(),
+    }
+    let turns_found: Option<std.json.Cursor> = try { thread.clone().get_field("turns")? } catch { std.json.Bad { .. } => Option.None }
+    if turns_found is .None {
+        rpc_close(move child)
+        return .Err("codex thread has no turns".clone())
+    }
+    let turns: std.json.Cursor = match turns_found {
+        .Some(tf) => tf.clone(),
+        .None => rc.clone(),
+    }
+    let index: i64 = -1
+    let prev_turn_id = "".clone()
+    let fork_after = "".clone()
+    let i: u64 = 0
+    while arr_at(turns.clone(), i) is .Some(turn) {
+        let turn_id = str_or(turn.clone(), "id", "")
+        let items_found: Option<std.json.Cursor> = try { turn.clone().get_field("items")? } catch { std.json.Bad { .. } => Option.None }
+        if items_found is .Some(items) {
+            let j: u64 = 0
+            while arr_at(items.clone(), j) is .Some(item) {
+                if str_or(item.clone(), "type", "") == "userMessage" {
+                    let text = "".clone()
+                    let content_found: Option<std.json.Cursor> = try { item.clone().get_field("content")? } catch { std.json.Bad { .. } => Option.None }
+                    if content_found is .Some(content) {
+                        let k: u64 = 0
+                        while arr_at(content.clone(), k) is .Some(part) {
+                            if str_or(part.clone(), "type", "") == "text" {
+                                if !text.is_empty() { text = "$text\n".clone() }
+                                text = "$text${str_or(part.clone(), "text", "")}".clone()
+                            }
+                            k += 1
+                        }
+                    }
+                    if text == user_text {
+                        index = i.to_i64()
+                        fork_after = prev_turn_id.clone()
+                    }
+                }
+                j += 1
+            }
+        }
+        prev_turn_id = turn_id.clone()
+        i += 1
+    }
+    if index < 0 {
+        rpc_close(move child)
+        return .Err("codex message not found in thread (matched by text)".clone())
+    }
+    let preset = codex_preset(mode_id.clone())
+    let new_id = "".clone()
+    let failure = "".clone()
+    if index == 0 {
+        let fresh_cfg = CodexTurnConfig { cwd: cwd.clone(), mode_id: mode_id.clone(), ..CodexTurnConfig {} }
+        let start_params = codex_thread_params(fresh_cfg.clone())
+        let started = rpc_request(mut child, mut buf, mut pending, mut counter, "thread/start", start_params.clone())
+        if started is .Ok(line2) {
+            let text2 = started.ok() ?? "".clone()
+            let raw2 = std.bytes.of_str(text2.clone())
+            let rc2 = std.json.Cursor.new(raw2.view_of())
+            let rf: Option<std.json.Cursor> = try { rc2.clone().get_field("result")? } catch { std.json.Bad { .. } => Option.None }
+            let result2: std.json.Cursor = match rf { .Some(r) => r.clone(), .None => rc2.clone() }
+            let tf: Option<std.json.Cursor> = try { result2.clone().get_field("thread")? } catch { std.json.Bad { .. } => Option.None }
+            if tf is .Some(t) { new_id = str_or(t.clone(), "id", "") }
+            if new_id.is_empty() { failure = "codex thread/start: no thread id".clone() }
+        } else if started is .Err(e) {
+            failure = started.err() ?? "".clone()
+        }
+    } else {
+        let fork_params = "{\"threadId\":\"${jesc(thread_id.clone())}\",\"lastTurnId\":\"${jesc(fork_after.clone())}\",\"cwd\":\"${jesc(cwd.clone())}\",\"approvalPolicy\":\"${preset.0}\",\"sandbox\":\"${preset.1}\",\"excludeTurns\":true}".clone()
+        let forked = rpc_request(mut child, mut buf, mut pending, mut counter, "thread/fork", fork_params.clone())
+        if forked is .Ok(line3) {
+            let text3 = forked.ok() ?? "".clone()
+            let raw3 = std.bytes.of_str(text3.clone())
+            let rc3 = std.json.Cursor.new(raw3.view_of())
+            let rf2: Option<std.json.Cursor> = try { rc3.clone().get_field("result")? } catch { std.json.Bad { .. } => Option.None }
+            let result3: std.json.Cursor = match rf2 { .Some(r) => r.clone(), .None => rc3.clone() }
+            let tf2: Option<std.json.Cursor> = try { result3.clone().get_field("thread")? } catch { std.json.Bad { .. } => Option.None }
+            if tf2 is .Some(t) { new_id = str_or(t.clone(), "id", "") }
+            if new_id.is_empty() { failure = "codex thread/fork: no thread id".clone() }
+        } else if forked is .Err(e) {
+            failure = forked.err() ?? "".clone()
+        }
+    }
+    rpc_close(move child)
+    if failure.is_empty() { .Ok(new_id.clone()) } else { .Err(failure.clone()) }
+}
+
+pub fn codex_compact(thread_id: str, cwd: str, mode_id: str, model: str, thinking: str) -> Result<bool, str> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let conn_t = match codex_connect(cwd.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let child = conn_t.0
+    let buf = conn_t.1
+    let pending = conn_t.2
+    let counter = conn_t.3
+    let cfg = CodexTurnConfig { cwd: cwd.clone(), mode_id: mode_id.clone(), model: model.clone(), thinking: thinking.clone(), thread_id: thread_id.clone(), ..CodexTurnConfig {} }
+    let thread_params = codex_thread_params(cfg.clone())
+    let inner = thread_params[1..(thread_params.len() - 1)].clone()
+    let resume_params = if inner.is_empty() {
+        "{\"threadId\":\"${jesc(thread_id.clone())}\",\"excludeTurns\":true}".clone()
+    } else {
+        "{\"threadId\":\"${jesc(thread_id.clone())}\",\"excludeTurns\":true,$inner}".clone()
+    }
+    let resumed = rpc_request(mut child, mut buf, mut pending, mut counter, "thread/resume", resume_params.clone())
+    if resumed is .Err(e) {
+        let err = resumed.err() ?? "".clone()
+        rpc_close(move child)
+        return .Err(err.clone())
+    }
+    let started = rpc_request(mut child, mut buf, mut pending, mut counter, "thread/compact/start", "{\"threadId\":\"${jesc(thread_id.clone())}\"}".clone())
+    if started is .Err(e) {
+        let err = started.err() ?? "".clone()
+        rpc_close(move child)
+        return .Err(err.clone())
+    }
+    let st = CodexTurn {}
+    let deadline = std.sys.Clock.now() + 300000000000
+    let initial_pending = pending.clone()
+    pending = []
+    for line in initial_pending.clone() {
+        let _d = try { codex_dispatch_line(mut child, mut st, line.clone(), Policy.DenyAll, { r => PermissionResponse.deny("compaction".clone()) })? } catch { std.sys.IoError { .. } => () }
+    }
+    while !st.done && std.sys.Clock.now() < deadline {
+        match rpc_read_line(mut child, mut buf) {
+            .Some(text) => {
+                let _d = try { codex_dispatch_line(mut child, mut st, text.clone(), Policy.DenyAll, { r => PermissionResponse.deny("compaction".clone()) })? } catch { std.sys.IoError { .. } => () }
+            },
+            .None => {
+                let exited_now: Option<std.sys.Exit> = try { child.try_wait()? } catch { std.sys.IoError { .. } => Option.None }
+                if exited_now is .Some(_) { break }
+            },
+        }
+    }
+    rpc_close(move child)
+    if st.done && st.status == RunStatus.Completed { .Ok(true) } else if st.done { .Err("codex compact ${RunStatus.name(st.status.clone())}".clone()) } else { .Err("codex compaction did not finish within 5 minutes".clone()) }
+}
+
+pub fn codex_goal_op(thread_id: str, cwd: str, op: str, objective: str, budget: u64, has_budget: bool) -> Result<Option<Goal>, str> needs { std.sys.Process, std.sys.Clock } {
+    let conn_t = match codex_connect(cwd.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let child = conn_t.0
+    let buf = conn_t.1
+    let pending = conn_t.2
+    let counter = conn_t.3
+    let params = "".clone()
+    let method = "".clone()
+    if op == "set" {
+        method = "thread/goal/set".clone()
+        params = "{\"threadId\":\"${jesc(thread_id.clone())}\",\"origin\":\"user\",\"objective\":\"${jesc(objective.clone())}\"".clone()
+        if has_budget { params = "$params,\"tokenBudget\":$budget".clone() }
+        params = "$params}".clone()
+    } else if op == "get" {
+        method = "thread/goal/get".clone()
+        params = "{\"threadId\":\"${jesc(thread_id.clone())}\"}".clone()
+    } else if op == "clear" {
+        method = "thread/goal/clear".clone()
+        params = "{\"threadId\":\"${jesc(thread_id.clone())}\",\"origin\":\"user\"}".clone()
+    } else if op == "pause" {
+        method = "thread/goal/set".clone()
+        params = "{\"threadId\":\"${jesc(thread_id.clone())}\",\"origin\":\"user\",\"status\":\"paused\"}".clone()
+    } else {
+        method = "thread/goal/set".clone()
+        params = "{\"threadId\":\"${jesc(thread_id.clone())}\",\"origin\":\"user\",\"status\":\"active\"}".clone()
+    }
+    let resp = rpc_request(mut child, mut buf, mut pending, mut counter, method.clone(), params.clone())
+    let out: Option<Goal> = .None
+    let failure = "".clone()
+    if resp is .Ok(line) {
+        if op == "clear" {
+            out = .None
+        } else {
+            let line_text = resp.ok() ?? "".clone()
+            let raw = std.bytes.of_str(line_text.clone())
+            let rc = std.json.Cursor.new(raw.view_of())
+            let result_found: Option<std.json.Cursor> = try { rc.clone().get_field("result")? } catch { std.json.Bad { .. } => Option.None }
+            let result: std.json.Cursor = match result_found { .Some(r) => r.clone(), .None => rc.clone() }
+            let goal_found: Option<std.json.Cursor> = try { result.clone().get_field("goal")? } catch { std.json.Bad { .. } => Option.None }
+            if goal_found is .Some(g) {
+                out = .Some(codex_goal_from(g.clone()))
+            } else if op == "get" {
+                out = .None
+            } else {
+                failure = "codex $method: no goal in response".clone()
+            }
+        }
+    } else if resp is .Err(e) {
+        failure = resp.err() ?? "".clone()
+    }
+    rpc_close(move child)
+    if failure.is_empty() { .Ok(out.clone()) } else { .Err(failure.clone()) }
+}
+
+pub fn codex_fast_tier_pub(model: str, cwd: str) -> str needs { std.sys.Process, std.sys.Clock } {
+    let conn_t = match codex_connect(cwd.clone()) {
+        .Ok(v) => v,
+        .Err(_) => return "".clone(),
+    }
+    let child = conn_t.0
+    let buf = conn_t.1
+    let pending = conn_t.2
+    let counter = conn_t.3
+    let resp = rpc_request(mut child, mut buf, mut pending, mut counter, "model/list", "{}")
+    let tier = "".clone()
+    if resp is .Ok(line) {
+        let line_text = resp.ok() ?? "".clone()
+        let raw = std.bytes.of_str(line_text.clone())
+        let rc = std.json.Cursor.new(raw.view_of())
+        let result_found: Option<std.json.Cursor> = try { rc.clone().get_field("result")? } catch { std.json.Bad { .. } => Option.None }
+        let result: std.json.Cursor = match result_found { .Some(r) => r.clone(), .None => rc.clone() }
+        let data_found: Option<std.json.Cursor> = try { result.clone().get_field("data")? } catch { std.json.Bad { .. } => Option.None }
+        if data_found is .Some(data) {
+            tier = codex_fast_tier_from_models(data.clone(), model.clone())
+        }
+    }
+    rpc_close(move child)
+    tier.clone()
+}
+
+pub fn codex_complete(prompt_text: str, model: str, cwd: str) -> StreamTurnResult needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let cfg = CodexTurnConfig {
+        cwd: cwd.clone(),
+        mode_id: "read-only".clone(),
+        model: model.clone(),
+        ephemeral: true,
+        ..CodexTurnConfig {}
+    }
+    codex_execute_turn(cfg, Prompt.from_text(prompt_text.clone()), "".clone(), Policy.DenyAll, { r => PermissionResponse.deny("one-shot completion: tools are not available".clone()) })
+}
+
+
+pub fn codex_fork_id_by_text(thread_id: str, cwd: str, mode_id: str, user_text: str) -> Result<str, str> needs { std.sys.Process, std.sys.Clock } {
+    if user_text.is_empty() {
+        return codex_fork_id(thread_id.clone(), cwd.clone(), mode_id.clone(), "".clone())
+    }
+    let turns_resp = codex_read_turns(thread_id.clone(), cwd.clone())
+    if turns_resp is .Err(_) {
+        return .Err(turns_resp.err() ?? "".clone())
+    }
+    let turns = turns_resp.ok() ?? [].clone()
+    let idx: u64 = 0
+    let found_at: i64 = -1
+    while idx < turns.len() {
+        let turn = turns.get_cloned(idx) ?? CodexTurnInfo {}
+        if turn.user_text == user_text {
+            found_at = idx.to_i64()
+        }
+        idx += 1
+    }
+    if found_at < 0 {
+        return .Err("codex message not found in thread".clone())
+    }
+    if found_at == 0 {
+        return .Err("nothing before the first message to fork; open a new session instead".clone())
+    }
+    let prev = turns.get_cloned((found_at - 1).to_u64()) ?? CodexTurnInfo {}
+    codex_fork_id(thread_id.clone(), cwd.clone(), mode_id.clone(), prev.user_id.clone())
+}
+
+
+pub fn codex_read_turns(thread_id: str, cwd: str) -> Result<Vec<CodexTurnInfo>, str> needs { std.sys.Process, std.sys.Clock } {
+    let conn_t = match codex_connect(cwd.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e.clone()),
+    }
+    let child = conn_t.0
+    let buf = conn_t.1
+    let pending = conn_t.2
+    let counter = conn_t.3
+    let resp = codex_read_thread(mut child, mut buf, mut pending, mut counter, thread_id.clone())
+    rpc_close(move child)
+    if resp is .Err(e) {
+        return .Err(resp.err() ?? "".clone())
+    }
+    let line_text = resp.ok() ?? "".clone()
+    let raw = std.bytes.of_str(line_text.clone())
+    let rc = std.json.Cursor.new(raw.view_of())
+    let result_found: Option<std.json.Cursor> = try { rc.clone().get_field("result")? } catch { std.json.Bad { .. } => Option.None }
+    let result: std.json.Cursor = match result_found {
+        .Some(r) => r.clone(),
+        .None => rc.clone(),
+    }
+    let turns: Vec<CodexTurnInfo> = []
+    let thread_found: Option<std.json.Cursor> = try { result.clone().get_field("thread")? } catch { std.json.Bad { .. } => Option.None }
+    let thread_cur = match thread_found {
+        .Some(t) => t.clone(),
+        .None => result.clone(),
+    }
+    let turns_found: Option<std.json.Cursor> = try { thread_cur.clone().get_field("turns")? } catch { std.json.Bad { .. } => Option.None }
+    if turns_found is .Some(turns_cur) {
+        let i: u64 = 0
+        while arr_at(turns_cur.clone(), i) is .Some(turn) {
+            let info = CodexTurnInfo { id: str_or(turn.clone(), "id", ""), ..CodexTurnInfo {} }
+            let items_found: Option<std.json.Cursor> = try { turn.clone().get_field("items")? } catch { std.json.Bad { .. } => Option.None }
+            if items_found is .Some(items_cur) {
+                let j: u64 = 0
+                while arr_at(items_cur.clone(), j) is .Some(item) {
+                    if str_or(item.clone(), "type", "") == "userMessage" && info.user_id.is_empty() {
+                        info.user_id = str_or(item.clone(), "id", "")
+                        info.user_text = std.text.join(str_list(item.clone(), "content"), "\n")
+                    }
+                    if codex_map_item(item.clone()) is .Some(mapped) {
+                        info.items.push(mapped.clone())
+                    }
+                    j += 1
+                }
+            }
+            turns.push(info.clone())
+            i += 1
+        }
+    }
+    .Ok(turns.clone())
+}
+
+pub struct CodexTurnInfo {
+    pub id: str = ""
+    pub user_id: str = ""
+    pub user_text: str = ""
+    pub items: Vec<TimelineItem> = []
+}
+

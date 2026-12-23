@@ -1,0 +1,235 @@
+namespace agentkit
+
+// Port of `src/policy.ts`. The TS handler closures become a `Policy` value
+// plus `decide`, because Blood closures cannot be stored in fields.
+
+/// Provider-neutral access levels. Each maps to a native mode.
+@derive(Copy, Eq)
+pub enum AccessLevel {
+    Plan
+    Supervised
+    AutoEdit
+    FullAccess
+}
+
+pub fn AccessLevel.name(a: AccessLevel) -> str {
+    match a {
+        AccessLevel.Plan => "plan",
+        AccessLevel.Supervised => "supervised",
+        AccessLevel.AutoEdit => "auto-edit",
+        AccessLevel.FullAccess => "full-access",
+    }
+}
+
+pub fn AccessLevel.parse(text: str) -> Option<AccessLevel> {
+    match text {
+        "plan" => .Some(AccessLevel.Plan),
+        "supervised" => .Some(AccessLevel.Supervised),
+        "auto-edit" => .Some(AccessLevel.AutoEdit),
+        "full-access" => .Some(AccessLevel.FullAccess),
+        _ => .None,
+    }
+}
+
+/// The native mode id for an access level on a provider (ACCESS_MODE_MAP).
+pub fn mode_for_access(provider: Provider, access: AccessLevel) -> Option<str> {
+    let plan = AccessLevel.Plan
+    let supervised = AccessLevel.Supervised
+    let auto_edit = AccessLevel.AutoEdit
+    let full = AccessLevel.FullAccess
+    match provider {
+        Provider.Claude => match access {
+            _ if access == plan => .Some("plan"),
+            _ if access == supervised => .Some("default"),
+            _ if access == auto_edit => .Some("acceptEdits"),
+            _ => .Some("bypassPermissions"),
+        },
+        Provider.Codex => match access {
+            _ if access == plan => .Some("plan"),
+            _ if access == supervised => .Some("read-only"),
+            _ if access == auto_edit => .Some("auto"),
+            _ => .Some("full-access"),
+        },
+        Provider.OpenCode => match access {
+            _ if access == plan => .Some("plan"),
+            _ => .Some("build"),
+        },
+        Provider.Antigravity => match access {
+            _ if access == plan => .Some("plan"),
+            _ if access == supervised => .Some("auto"),
+            _ if access == auto_edit => .Some("accept-edits"),
+            _ => .Some("full-access"),
+        },
+        Provider.Mock => match access {
+            _ if access == full => .Some("auto"),
+            _ => .Some("ask"),
+        },
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ToolCategory {
+    Read
+    Edit
+    Command
+    Network
+    Question
+    Plan
+    Other
+}
+
+pub fn ToolCategory.name(c: ToolCategory) -> str {
+    match c {
+        ToolCategory.Read => "read",
+        ToolCategory.Edit => "edit",
+        ToolCategory.Command => "command",
+        ToolCategory.Network => "network",
+        ToolCategory.Question => "question",
+        ToolCategory.Plan => "plan",
+        ToolCategory.Other => "other",
+    }
+}
+
+pub fn ToolCategory.parse(text: str) -> Option<ToolCategory> {
+    match text {
+        "read" => .Some(ToolCategory.Read),
+        "edit" => .Some(ToolCategory.Edit),
+        "command" => .Some(ToolCategory.Command),
+        "network" => .Some(ToolCategory.Network),
+        "question" => .Some(ToolCategory.Question),
+        "plan" => .Some(ToolCategory.Plan),
+        _ => .Some(ToolCategory.Other),
+    }
+}
+
+pub fn lower_ascii(s: str) -> str {
+    let bytes = std.bytes.of_str(s.clone())
+    let out: Vec<u8> = []
+    for b in bytes {
+        if b >= 65 && b <= 90 { out.push(b + 32) } else { out.push(b) }
+    }
+    std.text.from_utf8_lossy(out).clone()
+}
+
+priv fn name_has(name: str, needles: Vec<str>) -> bool {
+    for n in needles {
+        if name.contains(n.clone()) { return true }
+    }
+    false
+}
+
+/// Classify a permission request: typed detail first, then the tool name.
+pub fn categorize(request: PermissionRequest) -> ToolCategory {
+    if request.kind == PermissionKind.Question { return ToolCategory.Question }
+    if request.kind == PermissionKind.Plan { return ToolCategory.Plan }
+    if request.detail is .Some(d) {
+        match d {
+            ToolDetail.Shell { .. } => return ToolCategory.Command,
+            ToolDetail.Edit { .. } => return ToolCategory.Edit,
+            ToolDetail.Write { .. } => return ToolCategory.Edit,
+            ToolDetail.Fetch { .. } => return ToolCategory.Network,
+            ToolDetail.Search { kind, .. } => {
+                if kind == "web" { return ToolCategory.Network }
+                return ToolCategory.Read
+            },
+            _ => {}
+        }
+    }
+    let name = lower_ascii(request.name.clone())
+    if name_has(name.clone(), ["bash", "shell", "exec", "command"]) { return ToolCategory.Command }
+    if name_has(name.clone(), ["edit", "write", "patch"]) { return ToolCategory.Edit }
+    if name_has(name.clone(), ["read", "glob", "grep", "list", "view", "search"]) { return ToolCategory.Read }
+    if name_has(name.clone(), ["fetch", "web"]) { return ToolCategory.Network }
+    ToolCategory.Other
+}
+
+@derive(Copy, Eq)
+pub enum Decision {
+    Allow
+    Deny
+    Pending
+}
+
+/// Ready-made permission policies (the TS `policies` object). `FirstOf`
+/// tries each in order, first non-Pending wins.
+pub enum Policy {
+    AllowAll
+    DenyAll
+    ReadOnly
+    AcceptEdits
+    AllowCats(Vec<ToolCategory>)
+    Ask
+    FirstOf(Vec<Policy>)
+}
+
+pub fn decide(policy: Policy, request: PermissionRequest) -> Decision {
+    match policy {
+        Policy.AllowAll => {
+            if request.kind == PermissionKind.Question { Decision.Pending } else { Decision.Allow }
+        },
+        Policy.DenyAll => {
+            if request.kind == PermissionKind.Question { Decision.Pending } else { Decision.Deny }
+        },
+        Policy.ReadOnly => {
+            if categorize(request.clone()) == ToolCategory.Read {
+                Decision.Allow
+            } else if request.kind == PermissionKind.Question {
+                Decision.Pending
+            } else {
+                Decision.Deny
+            }
+        },
+        Policy.AcceptEdits => {
+            let c = categorize(request.clone())
+            if c == ToolCategory.Read || c == ToolCategory.Edit { Decision.Allow } else { Decision.Pending }
+        },
+        Policy.AllowCats(cats) => {
+            if cats.contains(categorize(request.clone())) { Decision.Allow } else { Decision.Pending }
+        },
+        Policy.Ask => Decision.Pending,
+        Policy.FirstOf(list) => {
+            for p in list {
+                let d = decide(p.clone(), request.clone())
+                if d != Decision.Pending { return d }
+            }
+            Decision.Pending
+        },
+    }
+}
+
+pub fn normalize_decision(decision: Decision) -> Option<PermissionResponse> {
+    match decision {
+        Decision.Allow => .Some(PermissionResponse.allow()),
+        Decision.Deny => .Some(PermissionResponse.deny("Denied by policy")),
+        Decision.Pending => .None,
+    }
+}
+
+/// The policy an access level implies when the provider has no native
+/// match (OpenCode allows edits by default, so supervised needs one).
+pub fn policy_for_access(provider: Provider, access: AccessLevel) -> Policy {
+    let is_full = access == AccessLevel.FullAccess
+    let is_auto = access == AccessLevel.AutoEdit
+    let is_plan = access == AccessLevel.Plan
+    if provider == Provider.OpenCode {
+        if is_plan { return Policy.ReadOnly }
+        if is_full { return Policy.AllowAll }
+        if is_auto { return Policy.AcceptEdits }
+        return Policy.ReadOnly
+    }
+    if is_full { Policy.AllowAll } else { Policy.Ask }
+}
+
+test "policy categorize and decide" {
+    let shell_req = PermissionRequest { name: "Bash", kind: PermissionKind.Tool, detail: .Some(ToolDetail.Shell { command: "ls", cwd: "", output: "", exit_code: -1 }), ..PermissionRequest {} }
+    assert categorize(shell_req.clone()) == ToolCategory.Command
+    assert decide(Policy.ReadOnly, shell_req.clone()) == Decision.Deny
+    let read_req = PermissionRequest { name: "read_file", kind: PermissionKind.Tool, ..PermissionRequest {} }
+    assert categorize(read_req.clone()) == ToolCategory.Read
+    assert decide(Policy.ReadOnly, read_req.clone()) == Decision.Allow
+    assert decide(Policy.AcceptEdits, shell_req.clone()) == Decision.Pending
+    assert decide(Policy.FirstOf([Policy.ReadOnly, Policy.AllowAll]), shell_req.clone()) == Decision.Deny
+    assert decide(Policy.FirstOf([Policy.AcceptEdits, Policy.AllowAll]), shell_req.clone()) == Decision.Allow
+    assert mode_for_access(Provider.Codex, AccessLevel.AutoEdit) == .Some("auto")
+    assert mode_for_access(Provider.Claude, AccessLevel.FullAccess) == .Some("bypassPermissions")
+}

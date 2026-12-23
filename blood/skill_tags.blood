@@ -1,0 +1,164 @@
+namespace agentkit
+
+// Port of `src/skill-tags.ts` (pure). The `$skill` token and the
+// `<skill-invoked>` tag. Offsets here are byte offsets (the TS used UTF-16
+// code units); ASCII prompts agree.
+
+pub struct SkillToken {
+    pub name: str = ""
+    pub start: u64 = 0
+    pub end: u64 = 0
+}
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn is_name_start(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57)
+}
+
+priv fn is_name_char(b: u8) -> bool {
+    is_name_start(b) || b == ':' || b == '_' || b == '-'
+}
+
+priv fn is_boundary(b: u8) -> bool {
+    is_ws(b) || b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?' || b == ')' || b == ']'
+}
+
+/// Every `$name` whose name is in `known`. A token starts at the beginning
+/// or after whitespace, its name contains a letter and does not start with
+/// a digit (`$5`, `$1.5k`, `a$b` are left alone), and it ends at whitespace,
+/// end of text, or closing punctuation.
+pub fn find_skill_tokens(text: str, known: Vec<str>) -> Vec<SkillToken> {
+    let tokens: Vec<SkillToken> = []
+    let bytes = std.bytes.of_str(text.clone())
+    let n = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        let at_token_start = bytes[i] == '$' && (i == 0 || is_ws(bytes[i - 1]))
+        if at_token_start && i + 1 < n && is_name_start(bytes[i + 1]) {
+            let first = bytes[i + 1]
+            let starts_digit = first >= 48 && first <= 57
+            let j = i + 1
+            let has_letter = false
+            while j < n && is_name_char(bytes[j]) {
+                let b = bytes[j]
+                if (b >= 97 && b <= 122) || (b >= 65 && b <= 90) { has_letter = true }
+                j += 1
+            }
+            // Dot segments: `.segment` only joins the name when a name char follows.
+            while j + 1 < n && bytes[j] == '.' && is_name_char(bytes[j + 1]) {
+                j += 1
+                while j < n && is_name_char(bytes[j]) {
+                    let b = bytes[j]
+                    if (b >= 97 && b <= 122) || (b >= 65 && b <= 90) { has_letter = true }
+                    j += 1
+                }
+            }
+            let ends_ok = j == n || is_boundary(bytes[j])
+            if ends_ok && has_letter && !starts_digit {
+                let name = text[(i + 1)..j].clone()
+                if known.contains(name.clone()) {
+                    tokens.push(SkillToken { name: name.clone(), start: i, end: j })
+                }
+                i = j
+                continue
+            }
+        }
+        i += 1
+    }
+    tokens
+}
+
+/// Replace tokens right-to-left so offsets stay valid.
+pub fn replace_skill_tokens(text: str, tokens: Vec<SkillToken>, render: (SkillToken) -> str) -> str {
+    let out = text.clone()
+    let idx = tokens.len()
+    while idx > 0 {
+        idx -= 1
+        let token = tokens.get_cloned(idx) ?? SkillToken {}
+        let replacement = render(token.clone())
+        let head = out[0..token.start].clone()
+        let tail = out[token.end..].clone()
+        out = "$head$replacement$tail".clone()
+    }
+    out
+}
+
+priv fn escape_attr(value: str) -> str {
+    value.replace("&", "&amp;").replace("\"", "&quot;").replace("<", "&lt;").clone()
+}
+
+priv fn unescape_attr(value: str) -> str {
+    value.replace("&lt;", "<").replace("&quot;", "\"").replace("&amp;", "&").clone()
+}
+
+/// Reference form: the model reads the file itself. With `body`, the
+/// SKILL.md body is inlined inside the tag instead.
+pub fn skill_tag(name: str, path: str, body: Option<str>) -> str {
+    let open = "<skill-invoked name=\"${escape_attr(name.clone())}\" path=\"${escape_attr(path.clone())}\">".clone()
+    if body is .Some(b) {
+        return "$open\n${b.trim()}\n</skill-invoked>".clone()
+    }
+    "${open}The user invoked the \"$name\" skill here. Before acting, read the SKILL.md at the path above (and any files it points to in its folder), then follow it.</skill-invoked>".clone()
+}
+
+pub enum SkillTextSegment {
+    Text(str)
+    Skill { name: str, path: str }
+}
+
+priv fn find_from(text: str, needle: str, from: u64) -> i64 {
+    let hit = try { text.find_from(needle.clone(), from)? } catch { NotFound { .. } => 0 }
+    if hit == 0 && !text[from..].starts_with(needle.clone()) { -1 } else { hit.to_i64() }
+}
+
+/// Turn a sent message back into text + skill chips (for rendering history).
+pub fn split_skill_tags(text: str) -> Vec<SkillTextSegment> {
+    let segments: Vec<SkillTextSegment> = []
+    let open_marker = "<skill-invoked name=\""
+    let close_marker = "</skill-invoked>"
+    let last: u64 = 0
+    while true {
+        let at_i = find_from(text.clone(), open_marker.clone(), last)
+        if at_i < 0 { break }
+        let at = at_i.to_u64()
+        let after_open = at + open_marker.len()
+        let name_end_i = find_from(text.clone(), "\" path=\"", after_open)
+        if name_end_i < 0 { break }
+        let name = text[after_open..name_end_i.to_u64()].clone()
+        let path_start = name_end_i.to_u64() + "\" path=\"".len()
+        let path_end_i = find_from(text.clone(), "\">", path_start)
+        if path_end_i < 0 { break }
+        let path = text[path_start..path_end_i.to_u64()].clone()
+        let body_start = path_end_i.to_u64() + 2
+        let close_i = find_from(text.clone(), close_marker.clone(), body_start)
+        if close_i < 0 { break }
+        let after = close_i.to_u64() + close_marker.len()
+        if at > last {
+            segments.push(SkillTextSegment.Text(text[last..at].clone()))
+        }
+        segments.push(SkillTextSegment.Skill { name: unescape_attr(name.clone()), path: unescape_attr(path.clone()) })
+        last = after
+    }
+    if last < text.len() {
+        segments.push(SkillTextSegment.Text(text[last..].clone()))
+    }
+    segments
+}
+
+test "skill tokens" {
+    let known: Vec<str> = ["repo-capsule", "blood"]
+    let tokens = find_skill_tokens("Look at $$repo-capsule and $$PATH $$5 a$$b $$blood.", known.clone())
+    assert tokens.len() == 2
+    assert (tokens.get_cloned(0) ?? SkillToken {}).name == "repo-capsule"
+    let replaced = replace_skill_tokens("use $$blood now", find_skill_tokens("use $$blood now", known.clone()), { t => "<${t.name}>" })
+    assert replaced == "use <blood> now"
+    let tag = skill_tag("blood", "/p/SKILL.md", .None)
+    assert tag.starts_with("<skill-invoked name=\"blood\" path=\"/p/SKILL.md\">")
+    let msg = "before ${skill_tag("blood", "/p/SKILL.md", .None)} after".clone()
+    let segs = split_skill_tags(msg)
+    assert segs.len() == 3
+    assert split_skill_tags("plain").len() == 1
+}

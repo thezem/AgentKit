@@ -1,0 +1,375 @@
+namespace agentkit
+
+// Port of the config half of `src/hub.ts`: one MCP server list for every
+// provider. The TS hub also proxied live MCP connections over a loopback
+// server; that serving layer is not ported (see PORTING.md) — `ToolHub`
+// here owns the registry, import from CLI configs, and the per-provider
+// server maps sessions are created with.
+
+pub struct HubServerConfig {
+    pub name: str = ""
+    pub kind: McpTransportKind = McpTransportKind.Stdio
+    pub command: str = ""
+    pub args: Vec<str> = []
+    pub url: str = ""
+    pub enabled: bool = true
+    pub load: str = "on-demand"
+    pub source: str = "hub"
+}
+
+pub struct NativeToolDef {
+    pub server: str = ""
+    pub name: str = ""
+    pub description: str = ""
+    pub read_only: bool = false
+}
+
+pub struct ToolHub {
+    pub servers: Vec<HubServerConfig> = []
+    pub tools: Vec<NativeToolDef> = []
+    pub exclusive: bool = true
+}
+
+pub fn ToolHub.new() -> ToolHub {
+    ToolHub { servers: [], tools: [], exclusive: true }
+}
+
+pub fn ToolHub.add(mut hub: ToolHub, server: HubServerConfig) {
+    hub.remove(server.name.clone())
+    hub.servers.push(server.clone())
+}
+
+pub fn ToolHub.remove(mut hub: ToolHub, name: str) -> bool {
+    let kept: Vec<HubServerConfig> = []
+    let removed = false
+    for s in hub.servers.clone() {
+        if s.name == name { removed = true } else { kept.push(s.clone()) }
+    }
+    hub.servers = kept
+    removed
+}
+
+pub fn ToolHub.get(hub: ToolHub, name: str) -> Option<HubServerConfig> {
+    for s in hub.servers.clone() {
+        if s.name == name { return .Some(s.clone()) }
+    }
+    .None
+}
+
+pub fn ToolHub.list(hub: ToolHub) -> Vec<HubServerConfig> {
+    hub.servers.clone()
+}
+
+pub fn ToolHub.set_enabled(mut hub: ToolHub, name: str, enabled: bool) -> bool {
+    let found = false
+    let i: u64 = 0
+    while i < hub.servers.len() {
+        let s = hub.servers.get_cloned(i) ?? HubServerConfig {}
+        if s.name == name {
+            s.enabled = enabled
+            hub.servers[i] = s.clone()
+            found = true
+        }
+        i += 1
+    }
+    found
+}
+
+pub fn ToolHub.add_tools(mut hub: ToolHub, server: str, tools: Vec<NativeToolDef>) {
+    for t in tools.clone() {
+        let def = t.clone()
+        def.server = server.clone()
+        hub.tools.push(def)
+    }
+}
+
+/// Enabled servers as provider configs — exactly what a new session gets.
+pub fn ToolHub.enabled_configs(hub: ToolHub) -> Vec<McpServerConfig> {
+    let out: Vec<McpServerConfig> = []
+    for s in hub.servers.clone() {
+        if !s.enabled { continue }
+        out.push(McpServerConfig {
+            name: s.name.clone(),
+            kind: s.kind,
+            command: s.command.clone(),
+            args: s.args.clone(),
+            url: s.url.clone(),
+            enabled: true,
+            always_load: s.load == "always",
+        })
+    }
+    out
+}
+
+/// Split a command line into words, honoring single/double quotes and
+/// backslash escapes (port of `splitCommand` in hub.ts).
+pub fn split_command(line: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let bytes = std.bytes.of_str(line.clone())
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes.get_cloned(i) ?? 0
+        if b == ' ' || b == '\t' {
+            i += 1
+            continue
+        }
+        if b == '"' || b == '\'' {
+            let quote = b
+            i += 1
+            let word_bytes: Vec<u8> = []
+            while i < bytes.len() {
+                let c = bytes.get_cloned(i) ?? 0
+                if c == quote { break }
+                if quote == '"' && c == '\\' && i + 1 < bytes.len() {
+                    word_bytes.push(bytes.get_cloned(i + 1) ?? 0)
+                    i += 2
+                    continue
+                }
+                word_bytes.push(c)
+                i += 1
+            }
+            if i < bytes.len() { i += 1 }
+            parts.push(std.text.from_utf8_lossy(word_bytes.clone()).clone())
+            continue
+        }
+        let start = i
+        while i < bytes.len() {
+            let c = bytes.get_cloned(i) ?? 0
+            if c == ' ' || c == '\t' { break }
+            i += 1
+        }
+        parts.push(line[start..i].clone())
+    }
+    parts
+}
+
+priv fn json_object_slice(text: str, at: u64) -> Option<str> {
+    let bytes = std.bytes.of_str(text.clone())
+    let i = at
+    while i < bytes.len() && (bytes.get_cloned(i) ?? 0) != '{' {
+        i += 1
+    }
+    if i >= bytes.len() { return .None }
+    let depth: u64 = 0
+    let in_str = false
+    let escaped = false
+    let start = i
+    while i < bytes.len() {
+        let b = bytes.get_cloned(i) ?? 0
+        if escaped {
+            escaped = false
+        } else if b == '\\' && in_str {
+            escaped = true
+        } else if b == '"' {
+            in_str = !in_str
+        } else if !in_str {
+            if b == '{' { depth += 1 }
+            if b == '}' {
+                depth -= 1
+                if depth == 0 {
+                    return .Some(text[start..(i + 1)].clone())
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn json_string_array(text: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let needle = "\"$key\"".clone()
+    let at = find_from(text.clone(), needle, 0)
+    if at < 0 { return out }
+    let open = find_from(text.clone(), "[", at.to_u64())
+    let close = find_from(text.clone(), "]", at.to_u64())
+    if open < 0 || close < 0 { return out }
+    let inner = text[(open.to_u64() + 1)..close.to_u64()].clone()
+    let pos: u64 = 0
+    while true {
+        let q1 = find_from(inner.clone(), "\"", pos)
+        if q1 < 0 { break }
+        let start = q1.to_u64() + 1
+        let q2 = find_from(inner.clone(), "\"", start)
+        if q2 < 0 { break }
+        out.push(inner[start..q2.to_u64()].clone())
+        pos = q2.to_u64() + 1
+    }
+    out
+}
+
+priv fn scan_json_servers(body: str, source: str) -> Vec<HubServerConfig> {
+    let servers: Vec<HubServerConfig> = []
+    let pos: u64 = 0
+    while true {
+        let name_quote = find_from(body.clone(), "\"", pos)
+        if name_quote < 0 { break }
+        let name_start = name_quote.to_u64() + 1
+        let name_end = find_from(body.clone(), "\"", name_start)
+        if name_end < 0 { break }
+        let name = body[name_start..name_end.to_u64()].clone()
+        let colon = find_from(body.clone(), ":", name_end.to_u64())
+        if colon < 0 { break }
+        if json_object_slice(body.clone(), colon.to_u64()) is .Some(obj) {
+            let enabled = !obj.contains("\"disabled\":true") && !obj.contains("\"disabled\": true") && !obj.contains("\"enabled\":false") && !obj.contains("\"enabled\": false")
+            if json_str_field(obj.clone(), "command") is .Some(command) {
+                servers.push(HubServerConfig {
+                    name: name.clone(),
+                    kind: McpTransportKind.Stdio,
+                    command: command.clone(),
+                    args: json_string_array(obj.clone(), "args"),
+                    url: "",
+                    enabled: enabled,
+                    load: "on-demand",
+                    source: source.clone(),
+                })
+            } else if json_str_field(obj.clone(), "url") is .Some(url) {
+                // OpenCode `remote` entries carry type+url; Claude/claude entries carry url directly.
+                servers.push(HubServerConfig {
+                    name: name.clone(),
+                    kind: McpTransportKind.Http,
+                    command: "",
+                    args: [],
+                    url: url.clone(),
+                    enabled: enabled,
+                    load: "on-demand",
+                    source: source.clone(),
+                })
+            }
+            pos = name_end.to_u64() + 1
+            // Skip past this entry's object so nested keys are not re-read as server names.
+            let obj_start = find_from(body.clone(), "{", colon.to_u64())
+            if obj_start >= 0 {
+                pos = obj_start.to_u64() + obj.len()
+            }
+            continue
+        }
+        break
+    }
+    servers
+}
+
+priv fn read_json_object(body: str, key: str) -> str {
+    let needle = "\"$key\"".clone()
+    let at = find_from(body.clone(), needle, 0)
+    if at < 0 { return "" }
+    json_object_slice(body.clone(), at.to_u64()) ?? ""
+}
+
+/// Just enough TOML for `[mcp_servers.<name>]` tables (port of readCodexToml).
+pub fn read_codex_toml(text: str) -> Vec<HubServerConfig> {
+    let servers: Vec<HubServerConfig> = []
+    let current: HubServerConfig = HubServerConfig {}
+    let have = false
+    for raw_line in text.split("\n") {
+        let line = raw_line.trim().clone()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.starts_with("[mcp_servers") {
+            if have {
+                servers.push(current.clone())
+            }
+            have = false
+            let after = line["[mcp_servers.".len()..].clone()
+            let end = find_from(after.clone(), "]", 0)
+            let name_part = if end >= 0 { after[0..end.to_u64()].clone() } else { after.clone() }
+            let clean = name_part.replace("\"", "").trim().clone()
+            if clean.contains(".") { continue }
+            current = HubServerConfig { name: clean.clone(), source: "codex", ..HubServerConfig {} }
+            have = true
+            continue
+        }
+        if line.starts_with("[") {
+            if have {
+                servers.push(current.clone())
+            }
+            have = false
+            continue
+        }
+        if !have { continue }
+        let eq = find_from(line.clone(), "=", 0)
+        if eq < 0 { continue }
+        let key = line[0..eq.to_u64()].trim().clone()
+        let value = line[(eq.to_u64() + 1)..].trim().clone()
+        if key == "command" {
+            current.command = value.replace("\"", "").clone()
+            current.kind = McpTransportKind.Stdio
+        } else if key == "url" {
+            current.url = value.replace("\"", "").clone()
+            current.kind = McpTransportKind.Http
+        } else if key == "args" {
+            current.args = toml_string_array(value.clone())
+        } else if key == "enabled" {
+            current.enabled = value != "false"
+        }
+    }
+    if have {
+        servers.push(current.clone())
+    }
+    servers
+}
+
+priv fn toml_string_array(value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let pos: u64 = 0
+    while true {
+        let q1 = find_from(value.clone(), "\"", pos)
+        if q1 < 0 { break }
+        let start = q1.to_u64() + 1
+        let q2 = find_from(value.clone(), "\"", start)
+        if q2 < 0 { break }
+        out.push(value[start..q2.to_u64()].clone())
+        pos = q2.to_u64() + 1
+    }
+    out
+}
+
+priv fn read_text_or_empty(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path.clone())? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+}
+
+/// Servers a CLI already has configured (Claude `~/.claude.json`, Codex
+/// `~/.codex/config.toml`, OpenCode `~/.config/opencode/opencode.json`).
+pub fn read_cli_servers(home: str, source: str) -> Vec<HubServerConfig> needs { std.sys.Fs } {
+    if source == "claude" {
+        let raw = read_text_or_empty(std.path.join(home.clone(), ".claude.json"))
+        return scan_json_servers(read_json_object(raw.clone(), "mcpServers"), "claude")
+    }
+    if source == "opencode" {
+        let raw = read_text_or_empty(std.path.join(home.clone(), ".config/opencode/opencode.json"))
+        if raw.is_empty() {
+            raw = read_text_or_empty(std.path.join(home.clone(), ".config/opencode/opencode.jsonc"))
+        }
+        return scan_json_servers(read_json_object(raw.clone(), "mcp"), "opencode")
+    }
+    if source == "codex" {
+        let raw = read_text_or_empty(std.path.join(home.clone(), ".codex/config.toml"))
+        return read_codex_toml(raw.clone())
+    }
+    []
+}
+
+/// Pull in what Claude/Codex/OpenCode already have. Returns how many were added.
+pub fn ToolHub.import_from(mut hub: ToolHub, home: str) -> u64 needs { std.sys.Fs } {
+    let added: u64 = 0
+    for source in ["claude", "codex", "opencode"] {
+        for server in read_cli_servers(home.clone(), source.clone()) {
+            if hub.get(server.name.clone()) is .None {
+                hub.add(server.clone())
+                added += 1
+            }
+        }
+    }
+    added
+}
+
+test "hub split command and codex toml" {
+    let parts = split_command("npx -y \"my server\" 'a b' plain\\x")
+    assert parts.len() == 5
+    assert (parts.get_cloned(1) ?? "") == "-y"
+    assert (parts.get_cloned(2) ?? "") == "my server"
+    let servers = read_codex_toml("[mcp_servers.files]\ncommand = \"npx\"\nargs = [\"-y\", \"my-mcp\"]\n\n[mcp_servers.web]\nurl = \"https://example.com/mcp\"\nenabled = false\n")
+    assert servers.len() == 2
+    assert (servers.get_cloned(0) ?? HubServerConfig {}).command == "npx"
+    assert (servers.get_cloned(0) ?? HubServerConfig {}).args.len() == 2
+    assert !(servers.get_cloned(1) ?? HubServerConfig {}).enabled
+}

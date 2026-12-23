@@ -1,0 +1,49 @@
+namespace agentkit
+
+/// Port of `src/errors.ts`: a stable code, a message, the provider at fault.
+pub struct AgentKitError {
+    pub code: str = "UNKNOWN"
+    pub message: str = ""
+    pub provider: str = ""
+    pub capability: str = ""
+}
+
+pub fn AgentKitError.unknown_provider(name: str) -> AgentKitError {
+    AgentKitError { code: "UNKNOWN_PROVIDER", message: "unknown provider: $name".clone(), provider: name.clone(), capability: "" }
+}
+
+pub fn AgentKitError.provider_unavailable(provider: str, detail: str) -> AgentKitError {
+    AgentKitError { code: "PROVIDER_UNAVAILABLE", message: detail.clone(), provider: provider.clone(), capability: "" }
+}
+
+/// Thrown before calling a provider for a primitive it does not support.
+/// Check `session.capabilities` to hide the control instead.
+pub fn AgentKitError.unsupported(provider: str, capability: str, detail: str) -> AgentKitError {
+    let suffix = if detail.is_empty() { "" } else { " ($detail)".clone() }
+    AgentKitError {
+        code: "UNSUPPORTED_CAPABILITY",
+        message: "$provider does not support $capability$suffix".clone(),
+        provider: provider.clone(),
+        capability: capability.clone(),
+    }
+}
+
+pub fn AgentKitError.session_busy(provider: str) -> AgentKitError {
+    AgentKitError { code: "SESSION_BUSY", message: "session is busy", provider: provider.clone(), capability: "" }
+}
+
+pub fn AgentKitError.session_closed(provider: str) -> AgentKitError {
+    AgentKitError { code: "SESSION_CLOSED", message: "session is closed", provider: provider.clone(), capability: "" }
+}
+
+pub fn AgentKitError.invalid_input(detail: str) -> AgentKitError {
+    AgentKitError { code: "INVALID_INPUT", message: detail.clone(), provider: "", capability: "" }
+}
+
+pub fn AgentKitError.signed_out(provider: str, detail: str) -> AgentKitError {
+    AgentKitError { code: "SIGNED_OUT", message: detail.clone(), provider: provider.clone(), capability: "" }
+}
+
+pub fn error_text(e: AgentKitError) -> str {
+    if e.capability.is_empty() { "${e.code}: ${e.message}".clone() } else { "${e.code}: ${e.message} [capability: ${e.capability}]".clone() }
+}

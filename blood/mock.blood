@@ -1,0 +1,345 @@
+namespace agentkit
+
+// Port of `capsules/mock/index.ts`: a deterministic fake provider with every
+// capability switched on. Prompt directives anywhere in the text:
+//   [tool] [ask] [fail] [slow] [compact]
+// Anything else is echoed back word by word. Blood turns are synchronous,
+// so a turn returns its full event list instead of streaming callbacks;
+// `[slow]` only inserts its marker into the reply path, no delay.
+
+pub const MOCK_WINDOW: u64 = 200000
+
+pub fn mock_capabilities() -> Capabilities {
+    Capabilities {
+        goals: true,
+        goal_pause: true,
+        goal_budget: true,
+        streaming: true,
+        reasoning_stream: true,
+        tool_detail: true,
+        permissions: true,
+        questions: true,
+        persistence: true,
+        session_listing: true,
+        history: true,
+        mode_switch: true,
+        model_switch: true,
+        thinking_switch: true,
+        fast_mode: true,
+        mcp_servers: false,
+        steer: true,
+        slash_commands: true,
+        images: true,
+        structured_output: true,
+        rewind_conversation: true,
+        rewind_files: false,
+        archive: true,
+        system_prompt: true,
+        fork: true,
+        compact: true,
+        plan_usage: true,
+        complete: true,
+        transcribe: false,
+    }
+}
+
+pub fn mock_modes() -> Vec<AgentMode> {
+    [
+        AgentMode { id: "ask", label: "Ask", description: "", unattended: false },
+        AgentMode { id: "auto", label: "Auto", description: "", unattended: true },
+    ]
+}
+
+pub fn mock_catalog() -> ProviderCatalog {
+    ProviderCatalog {
+        models: [
+            AgentModel {
+                provider: Provider.Mock,
+                id: "mock-1",
+                label: "Mock 1",
+                is_default: true,
+                context_window_max_tokens: MOCK_WINDOW,
+                source: "",
+                thinking_options: [
+                    ThinkingOption { id: "low", label: "low", description: "", is_default: false },
+                    ThinkingOption { id: "high", label: "high", description: "", is_default: false },
+                ],
+                default_thinking_option_id: "",
+                supports_fast_mode: true,
+                fast_mode_description: "3x faster streaming",
+            },
+            AgentModel { provider: Provider.Mock, id: "mock-2", label: "Mock 2", ..AgentModel {} },
+        ],
+        modes: mock_modes(),
+        default_mode_id: "ask",
+    }
+}
+
+pub fn mock_plan_usage() -> PlanUsage {
+    PlanUsage {
+        provider: Provider.Mock,
+        plan: "mock",
+        available: true,
+        windows: [
+            UsageWindow { id: "five_hour", label: "5-hour", used_percent: 12.0, resets_at: "", window_minutes: 300, has_window_minutes: true },
+            UsageWindow { id: "seven_day", label: "Weekly", used_percent: 40.0, resets_at: "", window_minutes: 10080, has_window_minutes: true },
+        ],
+    }
+}
+
+pub fn mock_complete(prompt: str, model: str) -> CompleteResult {
+    CompleteResult {
+        text: "mock: $prompt".clone(),
+        usage: Usage { input_tokens: prompt.len(), output_tokens: prompt.len() + 6, ..Usage {} },
+        model: if model.is_empty() { "mock-1" } else { model.clone() },
+    }
+}
+
+pub fn mock_commands() -> Vec<SlashCommand> {
+    [SlashCommand { name: "compact", description: "Pretend to compact", argument_hint: "", kind: "command" }]
+}
+
+priv fn strip_directives(text: str) -> str {
+    let out = text.clone()
+    out = out.replace("[tool]", "")
+    out = out.replace("[ask]", "")
+    out = out.replace("[slow]", "")
+    out = out.replace("[compact]", "")
+    out = out.replace("[fail]", "")
+    out.trim().clone()
+}
+
+priv fn skill_tags_to_dollars(text: str) -> str {
+    let out = ""
+    let pos: u64 = 0
+    while true {
+        let at = find_from(text.clone(), "<skill-invoked name=\"", pos)
+        if at < 0 {
+            out.push(text[pos..].clone())
+            break
+        }
+        out.push(text[pos..at.to_u64()].clone())
+        let name_start = at.to_u64() + "<skill-invoked name=\"".len()
+        let name_end = find_from(text.clone(), "\"", name_start)
+        if name_end < 0 {
+            out.push(text[at.to_u64()..].clone())
+            break
+        }
+        let name = text[name_start..name_end.to_u64()].clone()
+        let close = find_from(text.clone(), "</skill-invoked>", name_end.to_u64())
+        if close < 0 {
+            out.push(text[at.to_u64()..].clone())
+            break
+        }
+        out.push("$${name}")
+        pos = close.to_u64() + "</skill-invoked>".len()
+    }
+    out.clone()
+}
+
+priv fn split_words_keep_spaces(text: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let start: u64 = 0
+    let bytes = std.bytes.of_str(text.clone())
+    let i: u64 = 0
+    while i < bytes.len() {
+        let cb: u8 = bytes.get_cloned(i) ?? 0
+        if cb == ' ' {
+            words.push(text[start..(i + 1)].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < text.len() {
+        words.push(text[start..].clone())
+    }
+    words
+}
+
+priv fn answer_for(answers_json: str, key: str) -> str {
+    let needle = "\"$key\"".clone()
+    let at = find_from(answers_json.clone(), needle, 0)
+    if at < 0 { return "none" }
+    let colon = find_from(answers_json.clone(), ":", at.to_u64())
+    if colon < 0 { return "none" }
+    let quote = find_from(answers_json.clone(), "\"", colon.to_u64() + 1)
+    if quote < 0 { return "none" }
+    let start = quote.to_u64() + 1
+    let end = find_from(answers_json.clone(), "\"", start)
+    if end < 0 { return "none" }
+    answers_json[start..end.to_u64()].clone()
+}
+
+
+priv fn timeline_event(item: TimelineItem, turn_id: str) -> AgentEvent {
+    AgentEvent.Timeline { provider: Provider.Mock, item: item.clone(), turn_id: turn_id.clone(), timestamp: "" }
+}
+
+pub struct MockTurnResult {
+    pub events: Vec<AgentEvent> = []
+    pub status: RunStatus = RunStatus.Completed
+    pub final_text: str = ""
+    pub error: str = ""
+    pub usage: Usage = Usage {}
+}
+
+/// Plays one mock turn. `ask` stands in for the TS pending-permission
+/// promise: the session's permission handler answers synchronously.
+priv fn resolve_permission(policy: Policy, ask: PermissionRequest -> PermissionResponse, request: PermissionRequest) -> PermissionResponse {
+    match decide(policy.clone(), request.clone()) {
+        Decision.Allow => PermissionResponse.allow(),
+        Decision.Deny => PermissionResponse.deny("Denied by policy"),
+        Decision.Pending => ask(request.clone()),
+    }
+}
+
+pub fn mock_run_turn(
+    cwd: str,
+    mode_id: str,
+    text: str,
+    turn_id: str,
+    message_id: str,
+    client_message_id: str,
+    structured_output: bool,
+    used_before: u64,
+    policy: Policy,
+    ask: PermissionRequest -> PermissionResponse,
+) -> MockTurnResult {
+    let events: Vec<AgentEvent> = []
+    events.push(AgentEvent.Timeline { provider: Provider.Mock, item: TimelineItem.UserMessage { text: text.clone(), message_id: message_id.clone(), client_message_id: client_message_id.clone(), attachments: [] }, turn_id: turn_id.clone(), timestamp: "" })
+    let head40 = if text.len() > 40 { text[0..40].clone() } else { text.clone() }
+    events.push(timeline_event(TimelineItem.Reasoning { text: "Thinking about \"$head40\"".clone() }, turn_id.clone()))
+
+    if text.contains("[tool]") {
+        let call_id = "mock-call-$turn_id".clone()
+        let detail = ToolDetail.Shell { command: "echo hello", cwd: cwd.clone(), output: "", exit_code: -1 }
+        events.push(timeline_event(TimelineItem.ToolCall(ToolCall { call_id: call_id.clone(), name: "shell", status: ToolStatus.Running, detail: detail.clone(), error: "", input_chars: 0 }), turn_id.clone()))
+        let request = PermissionRequest {
+            id: call_id.clone(),
+            provider: Provider.Mock,
+            kind: PermissionKind.Tool,
+            name: "shell",
+            title: "Run: echo hello",
+            description: "",
+            detail: .Some(detail.clone()),
+            questions: [],
+            actions: [
+                PermissionAction { id: "once", label: "Allow", behavior: "allow" },
+                PermissionAction { id: "deny", label: "Deny", behavior: "deny" },
+            ],
+        }
+        events.push(AgentEvent.PermissionRequested { provider: Provider.Mock, request: request.clone(), turn_id: turn_id.clone() })
+        let answer: PermissionResponse = if mode_id == "auto" { PermissionResponse.allow() } else { resolve_permission(policy.clone(), ask, request.clone()) }
+        events.push(AgentEvent.PermissionResolved { provider: Provider.Mock, request_id: call_id.clone(), response: answer.clone() })
+        if answer.behavior == "allow" {
+            events.push(timeline_event(TimelineItem.ToolCall(ToolCall {
+                call_id: call_id.clone(),
+                name: "shell",
+                status: ToolStatus.Completed,
+                detail: ToolDetail.Shell { command: "echo hello", cwd: cwd.clone(), output: "hello\n", exit_code: 0 },
+                error: "",
+                input_chars: 0,
+            }), turn_id.clone()))
+        } else {
+            events.push(timeline_event(TimelineItem.ToolCall(ToolCall { call_id: call_id.clone(), name: "shell", status: ToolStatus.Failed, detail: detail.clone(), error: "denied by user", input_chars: 0 }), turn_id.clone()))
+        }
+    }
+
+    if text.contains("[ask]") {
+        let request = PermissionRequest {
+            id: "mock-q-$turn_id".clone(),
+            provider: Provider.Mock,
+            kind: PermissionKind.Question,
+            name: "question",
+            title: "",
+            description: "",
+            detail: .None,
+            questions: [Question {
+                id: "color",
+                header: "",
+                question: "Pick a color",
+                options: [
+                    QuestionOption { label: "red", description: "" },
+                    QuestionOption { label: "blue", description: "" },
+                ],
+                multi_select: false,
+                allow_other: false,
+            }],
+            actions: [],
+        }
+        events.push(AgentEvent.PermissionRequested { provider: Provider.Mock, request: request.clone(), turn_id: turn_id.clone() })
+        let answer = resolve_permission(policy.clone(), ask, request.clone())
+        events.push(AgentEvent.PermissionResolved { provider: Provider.Mock, request_id: request.id.clone(), response: answer.clone() })
+        let color = if answer.behavior == "allow" { answer_for(answer.answers_json.clone(), "color") } else { "none" }
+        events.push(AgentEvent.Timeline { provider: Provider.Mock, item: TimelineItem.AssistantMessage { text: "You picked $color. ".clone(), message_id: turn_id.clone() }, turn_id: turn_id.clone(), timestamp: "" })
+    }
+
+    if text.contains("[fail]") {
+        events.push(AgentEvent.TurnFailed { provider: Provider.Mock, turn_id: turn_id.clone(), error: "mock failure requested" })
+        return MockTurnResult { events: events.clone(), status: RunStatus.Failed, final_text: "", error: "mock failure requested", usage: Usage {} }
+    }
+
+    let reply = if structured_output {
+        "{\"ok\":true}"
+    } else {
+        "echo: ${strip_directives(skill_tags_to_dollars(text.clone()))}".clone()
+    }
+    let words = split_words_keep_spaces(reply.clone())
+    let has_compact = text.contains("[compact]")
+    let half = words.len() / 2
+    let final_text = ""
+    let n: u64 = 0
+    for word in words.clone() {
+        if has_compact && n == half {
+            events.push(AgentEvent.Timeline { provider: Provider.Mock, item: TimelineItem.Compaction { status: "completed" }, turn_id: turn_id.clone(), timestamp: "" })
+        }
+        events.push(AgentEvent.Timeline { provider: Provider.Mock, item: TimelineItem.AssistantMessage { text: word.clone(), message_id: turn_id.clone() }, turn_id: turn_id.clone(), timestamp: "" })
+        final_text.push(word.clone())
+        n += 1
+    }
+    let usage = Usage {
+        input_tokens: text.len(),
+        cached_input_tokens: 0,
+        output_tokens: reply.len(),
+        total_cost_usd: 0.0,
+        context_window_max_tokens: MOCK_WINDOW,
+        context_window_used_tokens: used_before + text.len() + reply.len(),
+        turn_input_tokens: text.len(),
+        turn_output_tokens: reply.len(),
+    }
+    events.push(AgentEvent.TurnCompleted { provider: Provider.Mock, turn_id: turn_id.clone(), usage: usage })
+    MockTurnResult { events: events.clone(), status: RunStatus.Completed, final_text: final_text.clone(), error: "", usage: usage }
+}
+
+/// One mock goal round (the TS `runGoal` loop, stepped by the session):
+/// complete after 2 rounds, blocked at 3 for `[goal-stall]`, limited when
+/// the token budget is spent.
+pub fn mock_step_goal(goal: Goal) -> Goal {
+    let rounds = goal.rounds + 1
+    let tokens_used = goal.tokens_used + goal.objective.len() + 20
+    let stall = goal.objective.contains("[goal-stall]")
+    let limit_rounds: u64 = if stall { 3 } else { 2 }
+    let status = GoalStatus.Active
+    let reason = ""
+    if goal.has_budget && tokens_used >= goal.token_budget {
+        status = GoalStatus.Limited
+    } else if rounds >= limit_rounds {
+        if stall {
+            status = GoalStatus.Blocked
+            reason = "mock goal stalled"
+        } else {
+            status = GoalStatus.Complete
+        }
+    }
+    Goal { objective: goal.objective.clone(), status: status, reason: reason.clone(), rounds: rounds, tokens_used: tokens_used, token_budget: goal.token_budget, has_budget: goal.has_budget, updated_at: "" }
+}
+
+test "mock echo and directives" {
+    let res = mock_run_turn("/tmp", "ask", "hello world", "t1", "m1", "", false, 0, Policy.Ask, { r => PermissionResponse.allow() })
+    assert res.status == RunStatus.Completed
+    assert res.final_text == "echo: hello world"
+    let tool_res = mock_run_turn("/tmp", "ask", "go [tool]", "t2", "m2", "", false, 0, Policy.Ask, { r => PermissionResponse.deny("no") })
+    assert tool_res.final_text.contains("echo: go")
+    let fail_res = mock_run_turn("/tmp", "ask", "boom [fail]", "t3", "m3", "", false, 0, Policy.Ask, { r => PermissionResponse.allow() })
+    assert fail_res.status == RunStatus.Failed
+}

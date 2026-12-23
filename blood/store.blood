@@ -1,0 +1,229 @@
+namespace agentkit
+
+// Port of `src/store.ts`. The TS used `node:sqlite`; Blood has no sqlite in
+// std, so this is an append-shaped JSONL file store with the same rules:
+// commit before show, submission intent before the provider call, outcome
+// after, idempotent requestId, single writer via pid, recovery marks a dead
+// process's running submissions `interrupted` and never re-sends them.
+
+@derive(std.Json, Eq)
+pub struct StoredSession {
+    pub key: str = ""
+    pub provider: str = ""
+    pub session_id: str = ""
+    pub cwd: str = ""
+    pub title: str = ""
+    pub updated_at: str = ""
+    pub pid: u64 = 0
+}
+
+@derive(std.Json, Eq)
+pub struct SubmissionRecord {
+    pub id: str = ""
+    pub session_key: str = ""
+    pub provider: str = ""
+    pub prompt: str = ""
+    pub status: str = "queued"
+    pub error: str = ""
+    pub turn_id: str = ""
+    pub final_text: str = ""
+    pub created_at: str = ""
+    pub updated_at: str = ""
+    pub pid: u64 = 0
+}
+
+@derive(std.Json, Eq)
+pub struct EventRecord {
+    pub key: str = ""
+    pub kind: str = ""
+    pub text: str = ""
+    pub message_id: str = ""
+    pub level: str = ""
+}
+
+pub struct Store {
+    pub path: str = ""
+    pub sessions: Vec<StoredSession> = []
+    pub submissions: Vec<SubmissionRecord> = []
+    pub events: Vec<EventRecord> = []
+}
+
+pub fn Store.open(path: str) -> Store needs { std.sys.Fs, std.sys.Process } {
+    let store = Store { path: path.clone(), sessions: [], submissions: [], events: [] }
+    let raw = try { std.sys.Fs.read_text(path.clone())? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    if raw.is_empty() { return store }
+    for line in raw.split("\n") {
+        if line.is_empty() { continue }
+        let kind = line[0..1].clone()
+        let body = line[1..].clone()
+        if kind == "S" {
+            let rec: StoredSession = std.json.decode(body.clone()) ?? StoredSession {}
+            if !rec.key.is_empty() { store.sessions.push(rec.clone()) }
+        } else if kind == "U" {
+            let rec: SubmissionRecord = std.json.decode(body.clone()) ?? SubmissionRecord {}
+            if !rec.id.is_empty() { store.submissions.push(rec.clone()) }
+        } else if kind == "E" {
+            let rec: EventRecord = std.json.decode(body.clone()) ?? EventRecord {}
+            if !rec.key.is_empty() { store.events.push(rec.clone()) }
+        }
+    }
+    store
+}
+
+priv fn store_save(store: Store) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = ""
+    for s in store.sessions.clone() {
+        text.push("S${std.json.encode(s.clone())}\n".clone())
+    }
+    for u in store.submissions.clone() {
+        text.push("U${std.json.encode(u.clone())}\n".clone())
+    }
+    for e in store.events.clone() {
+        text.push("E${std.json.encode(e.clone())}\n".clone())
+    }
+    std.sys.write_text(store.path.clone(), text.clone())?
+}
+
+pub fn Store.put_session(mut store: Store, rec: StoredSession) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let kept: Vec<StoredSession> = []
+    for s in store.sessions.clone() {
+        if s.key != rec.key { kept.push(s.clone()) }
+    }
+    kept.push(rec.clone())
+    store.sessions = kept
+    store_save(store.clone())?
+}
+
+pub fn Store.get_session(store: Store, key: str) -> Option<StoredSession> {
+    for s in store.sessions.clone() {
+        if s.key == key { return .Some(s.clone()) }
+    }
+    .None
+}
+
+pub fn Store.list_sessions(store: Store) -> Vec<StoredSession> {
+    store.sessions.clone()
+}
+
+pub fn Store.delete_session(mut store: Store, key: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let kept: Vec<StoredSession> = []
+    for s in store.sessions.clone() {
+        if s.key != key { kept.push(s.clone()) }
+    }
+    store.sessions = kept
+    store_save(store.clone())?
+}
+
+pub fn Store.put_submission(mut store: Store, rec: SubmissionRecord) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let kept: Vec<SubmissionRecord> = []
+    for u in store.submissions.clone() {
+        if u.id != rec.id { kept.push(u.clone()) }
+    }
+    kept.push(rec.clone())
+    store.submissions = kept
+    store_save(store.clone())?
+}
+
+pub fn Store.get_submission(store: Store, id: str) -> Option<SubmissionRecord> {
+    for u in store.submissions.clone() {
+        if u.id == id { return .Some(u.clone()) }
+    }
+    .None
+}
+
+/// Empty `session_key` / `status` match everything.
+pub fn Store.list_submissions(store: Store, session_key: str, status: str) -> Vec<SubmissionRecord> {
+    let out: Vec<SubmissionRecord> = []
+    for u in store.submissions.clone() {
+        if !session_key.is_empty() && u.session_key != session_key { continue }
+        if !status.is_empty() && u.status != status { continue }
+        out.push(u.clone())
+    }
+    out
+}
+
+pub fn is_terminal_submission(status: str) -> bool {
+    status == "completed" || status == "failed" || status == "canceled" || status == "withdrawn" || status == "interrupted"
+}
+
+/// Record one timeline item (the commit-before-show write).
+pub fn Store.append_event(mut store: Store, key: str, item: TimelineItem) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rec = match item.clone() {
+        TimelineItem.UserMessage { text, message_id, .. } => EventRecord { key: key.clone(), kind: "user", text: text.clone(), message_id: message_id.clone(), level: "" },
+        TimelineItem.AssistantMessage { text, message_id } => EventRecord { key: key.clone(), kind: "assistant", text: text.clone(), message_id: message_id.clone(), level: "" },
+        TimelineItem.Reasoning { text } => EventRecord { key: key.clone(), kind: "reasoning", text: text.clone(), message_id: "", level: "" },
+        TimelineItem.Notice { level, message } => EventRecord { key: key.clone(), kind: "notice", text: message.clone(), message_id: "", level: level.clone() },
+        TimelineItem.Error { message } => EventRecord { key: key.clone(), kind: "error", text: message.clone(), message_id: "", level: "" },
+        TimelineItem.ToolCall(call) => EventRecord { key: key.clone(), kind: "tool", text: call.name.clone(), message_id: call.call_id.clone(), level: "" },
+        TimelineItem.Todo { .. } => EventRecord { key: key.clone(), kind: "todo", text: "", message_id: "", level: "" },
+        TimelineItem.Compaction { status } => EventRecord { key: key.clone(), kind: "compaction", text: status.clone(), message_id: "", level: "" },
+    }
+    store.events.push(rec.clone())
+    store_save(store.clone())?
+}
+
+/// Replay the saved events into a transcript.
+pub fn Store.load_transcript(store: Store, key: str) -> Transcript {
+    let t = empty_transcript()
+    if store.get_session(key.clone()) is .Some(rec) {
+        t.session_id = rec.session_id.clone()
+    }
+    for e in store.events.clone() {
+        if e.key != key { continue }
+        let item = match e.kind.clone() {
+            "user" => TimelineItem.UserMessage { text: e.text.clone(), message_id: e.message_id.clone(), client_message_id: "", attachments: [] },
+            "assistant" => TimelineItem.AssistantMessage { text: e.text.clone(), message_id: e.message_id.clone() },
+            "reasoning" => TimelineItem.Reasoning { text: e.text.clone() },
+            "notice" => TimelineItem.Notice { level: if e.level.is_empty() { "info" } else { e.level.clone() }, message: e.text.clone() },
+            "error" => TimelineItem.Error { message: e.text.clone() },
+            "interrupted" => TimelineItem.Notice { level: "warning", message: "Interrupted: the process exited mid-turn. Everything above was saved; nothing was re-sent." },
+            _ => TimelineItem.Error { message: "" },
+        }
+        if e.kind == "tool" || e.kind == "todo" || e.kind == "compaction" { continue }
+        t.items = append_timeline(t.items.clone(), item.clone())
+    }
+    t
+}
+
+/// Mark submissions left running by a dead process as interrupted.
+/// Returns (and records) them; they are never re-sent automatically.
+pub fn Store.recover(mut store: Store) -> Vec<SubmissionRecord> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let pid = std.sys.Process.pid().to_u64()
+    let recovered: Vec<SubmissionRecord> = []
+    let i: u64 = 0
+    while i < store.submissions.len() {
+        let rec = store.submissions.get_cloned(i) ?? SubmissionRecord {}
+        let alive = rec.pid == pid
+        let pending = rec.status == "running" || rec.status == "queued"
+        if pending && !alive {
+            rec.status = "interrupted"
+            rec.updated_at = now_iso()
+            store.submissions[i] = rec.clone()
+            store.events.push(EventRecord { key: rec.session_key.clone(), kind: "interrupted", text: "", message_id: "", level: "" })
+            recovered.push(rec.clone())
+        }
+        i += 1
+    }
+    let _ = try { store_save(store.clone())? } catch { std.sys.IoError { .. } => () }
+    recovered
+}
+
+test "store roundtrip and recovery" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("agentkit-store")?
+        let path = std.path.join(dir.path(), "store.jsonl")
+        let store = Store.open(path.clone())
+        store.put_session(StoredSession { key: "k1", provider: "mock", session_id: "s1", cwd: "/tmp", title: "", updated_at: "", pid: 999999 }) ?? ()
+        store.append_event("k1", TimelineItem.AssistantMessage { text: "hi", message_id: "m1" }) ?? ()
+        store.put_submission(SubmissionRecord { id: "r1", session_key: "k1", provider: "mock", prompt: "x", status: "running", error: "", turn_id: "", final_text: "", created_at: "", updated_at: "", pid: 999999 }) ?? ()
+        let reopened = Store.open(path.clone())
+        assert (reopened.get_session("k1") ?? StoredSession {}).session_id == "s1"
+        let transcript = reopened.load_transcript("k1")
+        assert transcript.items.len() == 1
+        let store2 = reopened.clone()
+        let recovered = store2.recover()
+        assert recovered.len() == 1
+        assert (store2.get_submission("r1") ?? SubmissionRecord {}).status == "interrupted"
+        std.test.TempDir.close_quiet(move dir)
+    }
+}

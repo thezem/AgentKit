@@ -1,0 +1,516 @@
+namespace agentkit
+
+// Real-provider capsules, Blood style: each drives the locally signed-in
+// CLI in one-shot print mode through `std.sys.run_bytes` and parses its
+// JSON output. This replaces the TS streaming SDK/app-server clients with
+// the strongest equivalent the Blood stdlib offers cheaply (no long-lived
+// child stdin/stdout streaming): a turn runs to completion and its events
+// are returned as one list. Resume works only for Antigravity
+// (`--conversation`); see PORTING.md for the full gap list.
+
+pub fn provider_binary(provider: Provider) -> str {
+    match provider {
+        Provider.Claude => "claude",
+        Provider.Codex => "codex",
+        Provider.OpenCode => "opencode",
+        Provider.Antigravity => "agy",
+        Provider.Mock => "mock",
+    }
+}
+
+pub struct Capture {
+    pub code: i64 = -1
+    pub stdout: str = ""
+    pub stderr: str = ""
+    pub spawned: bool = false
+}
+
+pub fn run_capture(binary: str, args: Vec<str>, cwd: str) -> Capture needs { std.sys.Process } {
+    let cmd = std.sys.command(binary.clone())
+    for a in args.clone() {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    if !cwd.is_empty() {
+        std.sys.in_dir(mut cmd, cwd.clone())
+    }
+    let out = try { std.sys.run_bytes(cmd.clone(), 0)? } catch { std.sys.IoError { .. } => return Capture {} }
+    let code = match out.status {
+        std.sys.Exit.Code { code } => code.to_i64(),
+        std.sys.Exit.Signal { number } => 128 + number.to_i64(),
+        std.sys.Exit.Unknown => -1,
+    }
+    Capture {
+        code: code,
+        stdout: std.text.from_utf8_lossy(out.stdout.clone()).clone(),
+        stderr: std.text.from_utf8_lossy(out.stderr.clone()).clone(),
+        spawned: true,
+    }
+}
+
+/// Binary present + runnable. Does not prove the user is signed in.
+pub fn provider_available(provider: Provider) -> bool needs { std.sys.Process } {
+    if provider == Provider.Mock { return true }
+    let cap = run_capture(provider_binary(provider), ["--version"], "")
+    cap.spawned && cap.code == 0
+}
+
+pub fn cli_capabilities(provider: Provider) -> Capabilities {
+    match provider {
+        Provider.Mock => mock_capabilities(),
+        Provider.Claude => Capabilities { complete: true, system_prompt: true },
+        Provider.Codex => codex_capabilities(),
+        Provider.OpenCode => opencode_capabilities(),
+        Provider.Antigravity => Capabilities { persistence: true, complete: true, plan_usage: true, structured_output: true },
+    }
+}
+
+pub fn cli_modes(provider: Provider) -> Vec<AgentMode> {
+    match provider {
+        Provider.Claude => [
+            AgentMode { id: "default", label: "Default", ..AgentMode {} },
+            AgentMode { id: "plan", label: "Plan", ..AgentMode {} },
+            AgentMode { id: "acceptEdits", label: "Accept Edits", ..AgentMode {} },
+            AgentMode { id: "bypassPermissions", label: "Bypass Permissions", description: "Runs without asking", unattended: true },
+        ],
+        Provider.Codex => codex_modes(),
+        Provider.OpenCode => opencode_modes(),
+        Provider.Antigravity => antigravity_modes(),
+        Provider.Mock => mock_modes(),
+    }
+}
+
+pub fn antigravity_modes() -> Vec<AgentMode> {
+    [
+        AgentMode { id: "plan", label: "Plan", description: "Read-only planning mode (--mode plan)", ..AgentMode {} },
+        AgentMode { id: "accept-edits", label: "Accept Edits", description: "Auto-accept file edits (--mode accept-edits)", ..AgentMode {} },
+        AgentMode { id: "auto", label: "Auto", description: "Automatic execution mode (--mode auto)", ..AgentMode {} },
+        AgentMode { id: "full-access", label: "Full Access", description: "Auto-approve all tool permission requests (--dangerously-skip-permissions)", unattended: true },
+    ]
+}
+
+/// `agy models` output: one model per line, `*` marks the default.
+/// (Ported from capsules/antigravity/index.ts.)
+pub fn parse_agy_models(stdout: str) -> Vec<AgentModel> {
+    let models: Vec<AgentModel> = []
+    for line in stdout.split("\n") {
+        let trimmed = line.trim().clone()
+        if trimmed.is_empty() { continue }
+        if trimmed.starts_with("Available") { continue }
+        if trimmed.starts_with("MODEL") { continue }
+        let is_default = trimmed.starts_with("*")
+        let id = trimmed.clone()
+        if is_default { id = id[1..].trim().clone() }
+        if id.is_empty() { continue }
+        let label_at = find_from(id.clone(), "  ", 0)
+        let label = if label_at >= 0 { id[(label_at.to_u64() + 2)..].trim().clone() } else { id.clone() }
+        models.push(AgentModel {
+            provider: Provider.Antigravity,
+            id: id.clone(),
+            label: if label.is_empty() { id.clone() } else { label.clone() },
+            is_default: is_default,
+            thinking_options: [],
+            ..AgentModel {}
+        })
+    }
+    models
+}
+
+priv fn slugify(text: str) -> str {
+    let bytes = std.bytes.of_str(lower_ascii(text.clone()))
+    let out: Vec<u8> = []
+    let last_us = false
+    for b in bytes.clone() {
+        if (b >= 97 && b <= 122) || (b >= 48 && b <= 57) {
+            out.push(b)
+            last_us = false
+        } else if !last_us {
+            out.push('_')
+            last_us = true
+        }
+    }
+    std.text.from_utf8_lossy(out.clone()).clone()
+}
+
+/// `agy usage` prints tab-separated rows per quota. (Ported.)
+pub fn parse_agy_usage(stdout: str) -> Vec<UsageWindow> {
+    let windows: Vec<UsageWindow> = []
+    for line in stdout.split("\n") {
+        let cols: Vec<str> = []
+        for c in line.split("\t") { cols.push(c.trim().clone()) }
+        if cols.len() < 3 { continue }
+        let group = cols.get_cloned(0) ?? ""
+        let label = cols.get_cloned(1) ?? ""
+        let pct = cols.get_cloned(2) ?? ""
+        let resets = cols.get_cloned(3) ?? ""
+        if group.is_empty() || label.is_empty() { continue }
+        if !pct.ends_with("%") { continue }
+        let remaining = std.num.parse_f64(pct[0..(pct.len() - 1)].clone()) ?? -1.0
+        if remaining < 0.0 { continue }
+        let lower_label = lower_ascii(label.clone())
+        let minutes: u64 = 0
+        let has_minutes = false
+        if lower_label.contains("week") {
+            minutes = 10080
+            has_minutes = true
+        } else if lower_label.contains("day") || lower_label.contains("daily") {
+            minutes = 1440
+            has_minutes = true
+        }
+        let clean_label = if lower_label.ends_with("remaining") {
+            label[0..(label.len() - "remaining".len())].trim().clone()
+        } else {
+            label.clone()
+        }
+        windows.push(UsageWindow {
+            id: slugify("$group:$label".clone()),
+            label: "$group · $clean_label".clone(),
+            used_percent: 100.0 - remaining,
+            resets_at: resets.clone(),
+            window_minutes: minutes,
+            has_window_minutes: has_minutes,
+        })
+    }
+    windows
+}
+
+pub fn antigravity_plan_usage() -> PlanUsage needs { std.sys.Process } {
+    let cap = run_capture("agy", ["usage"], "")
+    if !cap.spawned || cap.code != 0 {
+        return PlanUsage { provider: Provider.Antigravity, plan: "", available: false, windows: [] }
+    }
+    let windows = parse_agy_usage(cap.stdout.clone())
+    PlanUsage { provider: Provider.Antigravity, plan: "", available: !windows.is_empty(), windows: windows }
+}
+
+pub fn antigravity_catalog() -> ProviderCatalog needs { std.sys.Process } {
+    let cap = run_capture("agy", ["models"], "")
+    let models: Vec<AgentModel> = if cap.spawned && cap.code == 0 { parse_agy_models(cap.stdout.clone()) } else { [] }
+    ProviderCatalog { models: models, modes: antigravity_modes(), default_mode_id: "auto" }
+}
+
+pub fn cli_catalog(provider: Provider) -> ProviderCatalog needs { std.sys.Process } {
+    match provider {
+        Provider.Mock => mock_catalog(),
+        Provider.Antigravity => antigravity_catalog(),
+        _ => ProviderCatalog { models: [], modes: cli_modes(provider), default_mode_id: "" },
+    }
+}
+
+// ------------------------------------------------------------ JSON scanning
+
+/// Minimal JSON string-field extractor for CLI output (the std Cursor API
+/// is the strict path; these scanners tolerate one trailing object). Handles
+/// the common escapes; `\uXXXX` decodes BMP code points below 128 exactly
+/// and keeps others as `?` — CLI prose survives, control is not the point.
+pub fn json_str_field(text: str, key: str) -> Option<str> {
+    // `"key":` — the colon stops a value like `"type":"text"` from matching key "text".
+    let needle = "\"$key\":".clone()
+    let at = find_from(text.clone(), needle.clone(), 0)
+    if at < 0 { return .None }
+    let i = at.to_u64() + needle.len()
+    let bytes = std.bytes.of_str(text.clone())
+    while i < bytes.len() && ((bytes.get_cloned(i) ?? 0) == ' ' || (bytes.get_cloned(i) ?? 0) == '\t') {
+        i += 1
+    }
+    if i >= bytes.len() || (bytes.get_cloned(i) ?? 0) != '"' { return .None }
+    i += 1
+    let out_bytes: Vec<u8> = []
+    while i < bytes.len() {
+        let b = bytes.get_cloned(i) ?? 0
+        if b == '"' { return .Some(std.text.from_utf8_lossy(out_bytes.clone()).clone()) }
+        if b == '\\' && i + 1 < bytes.len() {
+            let esc = bytes.get_cloned(i + 1) ?? 0
+            if esc == 'n' {
+                out_bytes.push('\n')
+            } else if esc == 't' {
+                out_bytes.push('\t')
+            } else if esc == 'r' {
+                out_bytes.push('\r')
+            } else if esc == 'u' && i + 5 < bytes.len() {
+                let hex = text[(i + 2)..(i + 6)].clone()
+                let cp = parse_hex4(hex.clone())
+                if cp < 128 && cp > 0 {
+                    out_bytes.push(cp.to_u8())
+                } else {
+                    out_bytes.push('?')
+                }
+                i += 4
+            } else {
+                out_bytes.push(esc)
+            }
+            i += 2
+            continue
+        }
+        out_bytes.push(b)
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_hex4(hex: str) -> u64 {
+    let bytes = std.bytes.of_str(hex.clone())
+    let v: u64 = 0
+    for b in bytes.clone() {
+        let d: u64 = if b >= 48 && b <= 57 {
+            (b - 48).to_u64()
+        } else if b >= 97 && b <= 102 {
+            (b - 87).to_u64()
+        } else if b >= 65 && b <= 70 {
+            (b - 55).to_u64()
+        } else {
+            0
+        }
+        v = v * 16 + d
+    }
+    v
+}
+
+pub fn json_num_field(text: str, key: str) -> Option<f64> {
+    let needle = "\"$key\":".clone()
+    let at = find_from(text.clone(), needle.clone(), 0)
+    if at < 0 { return .None }
+    let i = at.to_u64() + needle.len()
+    let bytes = std.bytes.of_str(text.clone())
+    while i < bytes.len() && (bytes.get_cloned(i) ?? 0) == ' ' { i += 1 }
+    let start = i
+    while i < bytes.len() {
+        let b = bytes.get_cloned(i) ?? 0
+        if (b >= 48 && b <= 57) || b == '.' || b == '-' || b == 'e' || b == 'E' || b == '+' {
+            i += 1
+        } else {
+            break
+        }
+    }
+    if i == start { return .None }
+    let parsed = try { std.num.parse_f64(text[start..i].clone())? } catch { std.Malformed { .. } => 0.0 }
+    if parsed == 0.0 && text[start..i].clone() != "0" && text[start..i].clone() != "0.0" { return .None }
+    .Some(parsed)
+}
+
+// ------------------------------------------------------------ one-shot runs
+
+pub struct CliTurnResult {
+    pub status: RunStatus = RunStatus.Completed
+    pub final_text: str = ""
+    pub error: str = ""
+    pub usage: Usage = Usage {}
+    pub new_session_id: str = ""
+}
+
+priv fn usage_from(text: str) -> Usage {
+    Usage {
+        input_tokens: (json_num_field(text.clone(), "input_tokens") ?? 0.0).to_u64(),
+        cached_input_tokens: (json_num_field(text.clone(), "cache_read_input_tokens") ?? json_num_field(text.clone(), "cache_read_tokens") ?? 0.0).to_u64(),
+        output_tokens: (json_num_field(text.clone(), "output_tokens") ?? 0.0).to_u64(),
+        total_cost_usd: json_num_field(text.clone(), "total_cost_usd") ?? 0.0,
+        ..Usage {}
+    }
+}
+
+priv fn last_line_with(lines: Vec<str>, needle: str) -> str {
+    let found = ""
+    for line in lines.clone() {
+        if line.contains(needle.clone()) { found = line.clone() }
+    }
+    found.clone()
+}
+
+pub fn cli_run_turn(
+    provider: Provider,
+    cwd: str,
+    model: str,
+    mode_id: str,
+    thinking: str,
+    fast: bool,
+    system_prompt: str,
+    session_id: str,
+    structured_output: bool,
+    prompt_text: str,
+) -> CliTurnResult needs { std.sys.Process } {
+    let _ = fast
+    let binary = provider_binary(provider)
+    let args: Vec<str> = []
+    match provider {
+        Provider.Claude => {
+            args.push("-p")
+            args.push("--output-format")
+            args.push("json")
+            if !mode_id.is_empty() {
+                args.push("--permission-mode")
+                args.push(mode_id.clone())
+            }
+            if !model.is_empty() {
+                args.push("--model")
+                args.push(model.clone())
+            }
+            if !system_prompt.is_empty() {
+                args.push("--append-system-prompt")
+                args.push(system_prompt.clone())
+            }
+            args.push(prompt_text.clone())
+        },
+        Provider.Codex => {
+            args.push("exec")
+            args.push("--json")
+            args.push("-C")
+            args.push(cwd.clone())
+            args.push("--skip-git-repo-check")
+            if !model.is_empty() {
+                args.push("--model")
+                args.push(model.clone())
+            }
+            if mode_id == "full-access" {
+                args.push("--dangerously-bypass-approvals-and-sandbox")
+            }
+            args.push(prompt_text.clone())
+        },
+        Provider.OpenCode => {
+            args.push("run")
+            args.push("--format")
+            args.push("json")
+            // cwd goes through run_capture's working directory; this
+            // opencode build has no --dir flag.
+            if !model.is_empty() {
+                args.push("--model")
+                args.push(model.clone())
+            }
+            args.push(prompt_text.clone())
+        },
+        Provider.Antigravity => {
+            args.push("--output-format")
+            args.push("stream-json")
+            if mode_id == "full-access" {
+                args.push("--dangerously-skip-permissions")
+            } else if !mode_id.is_empty() {
+                args.push("--mode")
+                args.push(mode_id.clone())
+            }
+            if !model.is_empty() {
+                args.push("--model")
+                args.push(model.clone())
+            }
+            if !thinking.is_empty() {
+                args.push("--effort")
+                args.push(thinking.clone())
+            }
+            if !session_id.is_empty() {
+                args.push("--conversation")
+                args.push(session_id.clone())
+            }
+            if structured_output {
+                args.push("--json-schema")
+                args.push("{\"type\":\"object\"}")
+            }
+            args.push("--print=$prompt_text".clone())
+        },
+        Provider.Mock => {}
+    }
+    let cap = run_capture(binary.clone(), args.clone(), cwd.clone())
+    if !cap.spawned {
+        return CliTurnResult {
+            status: RunStatus.Failed,
+            final_text: "",
+            error: "$binary not found or not runnable (install it and sign in)".clone(),
+            ..CliTurnResult {}
+        }
+    }
+    if provider == Provider.Claude {
+        let sid = json_str_field(cap.stdout.clone(), "session_id") ?? ""
+        let text = json_str_field(cap.stdout.clone(), "result") ?? ""
+        let is_error = cap.stdout.contains("\"is_error\":true") || cap.code != 0
+        let usage = usage_from(cap.stdout.clone())
+        usage.context_window_max_tokens = model_context_hint(model.clone())
+        if is_error {
+            let err = if text.is_empty() { cap.stderr.trim().clone() } else { text.clone() }
+            return CliTurnResult { status: RunStatus.Failed, final_text: text.clone(), error: if err.is_empty() { "claude exited with code ${cap.code}".clone() } else { err.clone() }, usage: usage, new_session_id: sid.clone() }
+        }
+        return CliTurnResult { status: RunStatus.Completed, final_text: text.clone(), error: "", usage: usage, new_session_id: sid.clone() }
+    }
+    if provider == Provider.Codex {
+        let lines = cap.stdout.split("\n")
+        let last = last_line_with(lines.clone(), "agent_message")
+        let text = json_str_field(last.clone(), "text") ?? ""
+        let done_line = last_line_with(lines.clone(), "turn.completed")
+        let usage = usage_from(done_line.clone())
+        let thread_line = last_line_with(lines.clone(), "thread_id")
+        let sid = json_str_field(thread_line.clone(), "thread_id") ?? ""
+        if cap.code != 0 && text.is_empty() {
+            return CliTurnResult { status: RunStatus.Failed, final_text: "", error: failure_text(cap.clone(), "codex"), usage: usage, new_session_id: sid.clone() }
+        }
+        return CliTurnResult { status: RunStatus.Completed, final_text: text.clone(), error: "", usage: usage, new_session_id: sid.clone() }
+    }
+    if provider == Provider.OpenCode {
+        let lines = cap.stdout.split("\n")
+        let text = ""
+        let sid = ""
+        for line in lines.clone() {
+            if line.contains("\"type\":\"text\"") {
+                if json_str_field(line.clone(), "text") is .Some(t) {
+                    text.push(t.clone())
+                }
+            }
+            if json_str_field(line.clone(), "sessionID") is .Some(s) {
+                sid = s.clone()
+            }
+        }
+        if cap.code != 0 && text.is_empty() {
+            return CliTurnResult { status: RunStatus.Failed, final_text: "", error: failure_text(cap.clone(), "opencode"), usage: Usage {}, new_session_id: sid.clone() }
+        }
+        return CliTurnResult { status: RunStatus.Completed, final_text: text.clone(), error: "", usage: Usage {}, new_session_id: sid.clone() }
+    }
+    // Antigravity stream-json
+    let lines = cap.stdout.split("\n")
+    let sid = session_id.clone()
+    let final_text = ""
+    let error_text_found = ""
+    let usage = Usage {}
+    for line in lines.clone() {
+        if json_str_field(line.clone(), "conversation_id") is .Some(cid) {
+            sid = cid.clone()
+        }
+        if line.contains("\"event\":\"result\"") {
+            if json_str_field(line.clone(), "response") is .Some(r) {
+                final_text = r.clone()
+            }
+            if line.contains("\"status\":\"ERROR\"") {
+                error_text_found = json_str_field(line.clone(), "error") ?? "Antigravity CLI error"
+            }
+            usage = usage_from(line.clone())
+        }
+        if line.contains("\"step_type\":\"agent_response\"") && final_text.is_empty() {
+            if json_str_field(line.clone(), "text_delta") is .Some(d) {
+                final_text.push(d.clone())
+            }
+        }
+    }
+    if !error_text_found.is_empty() || (cap.code != 0 && final_text.is_empty()) {
+        let err = if error_text_found.is_empty() { failure_text(cap.clone(), "agy") } else { error_text_found.clone() }
+        return CliTurnResult { status: RunStatus.Failed, final_text: final_text.clone(), error: err.clone(), usage: usage, new_session_id: sid.clone() }
+    }
+    CliTurnResult { status: RunStatus.Completed, final_text: final_text.clone(), error: "", usage: usage, new_session_id: sid.clone() }
+}
+
+priv fn failure_text(cap: Capture, who: str) -> str {
+    let stderr = cap.stderr.trim().clone()
+    if stderr.is_empty() { "$who exited with code ${cap.code}".clone() } else { stderr.clone() }
+}
+
+priv fn model_context_hint(model: str) -> u64 {
+    let _ = model
+    0
+}
+
+test "json scanners and agy parsers" {
+    let text = "{\"result\":\"he said \\\"hi\\\"\\nbye\",\"total_cost_usd\":0.25,\"input_tokens\":42}"
+    assert json_str_field(text.clone(), "result") == .Some("he said \"hi\"\nbye")
+    assert json_num_field(text.clone(), "input_tokens") == .Some(42.0)
+    assert json_str_field("{\"type\":\"text\",\"part\":{\"type\":\"text\",\"text\":\"ok\"}}", "text") == .Some("ok".clone())
+    assert json_num_field(text.clone(), "nope") == .None
+    let models = parse_agy_models("MODEL  NAME\n*gemini-x  Gemini X\nother  Other")
+    assert models.len() == 2
+    assert (models.get_cloned(0) ?? AgentModel {}).is_default
+    let windows = parse_agy_usage("Gemini Models\tWeekly Limit Remaining\t81%\t2026-12-25T21:22:15Z")
+    assert windows.len() == 1
+    assert (windows.get_cloned(0) ?? UsageWindow {}).used_percent == 19.0
+    assert (windows.get_cloned(0) ?? UsageWindow {}).window_minutes == 10080
+}

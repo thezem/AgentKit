@@ -1,0 +1,206 @@
+namespace agentkit
+
+// CLI entry: doctor / run / complete / skills.
+//   agentkit doctor
+//   agentkit run <provider> "<prompt>" [--cwd DIR] [--access LEVEL] [--mode ID] [--model M] [--store PATH] [--key K]
+//   agentkit complete <provider> "<prompt>" [--model M] [--cwd DIR]
+//   agentkit skills [--cwd DIR] [--search QUERY]
+
+priv fn out(text: str) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(text.clone())?
+}
+
+priv fn arg_flag(args: Vec<str>, name: str) -> str {
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if (args.get_cloned(i) ?? "") == name {
+            return args.get_cloned(i + 1) ?? ""
+        }
+        i += 1
+    }
+    ""
+}
+
+priv fn has_flag(args: Vec<str>, name: str) -> bool {
+    for a in args.clone() {
+        if a == name { return true }
+    }
+    false
+}
+
+priv fn print_usage() -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    out("agentkit — one layer over claude / codex / opencode / antigravity (+ mock)\n")?
+    out("usage:\n")?
+    out("  agentkit doctor\n")?
+    out("  agentkit sessions [provider] [--cwd DIR]\n".clone())?
+    out("  agentkit run <provider> \"<prompt>\" [--cwd DIR] [--access plan|supervised|auto-edit|full-access] [--mode ID] [--model M] [--store PATH] [--key K] [--allow|--deny]\n")?
+    out("  agentkit complete <provider> \"<prompt>\" [--model M] [--cwd DIR]\n")?
+    out("  agentkit skills [--cwd DIR] [--search QUERY]\n")?
+    ()
+}
+
+
+priv fn bench_lap(label: str, timer: std.time.Timer, n: u64) -> () needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let total_ms = std.time.Timer.elapsed_ns(timer).to_f64() / 1000000.0
+    let per = total_ms / n.to_f64()
+    out("$label: $per ms/op (n=$n, total $total_ms ms)\n")?
+    ()
+}
+
+priv fn run_bench() -> u8 needs { std.sys.Host } fails { AgentKitError, std.sys.IoError, std.Malformed } {
+    let kit = Kit.new("")
+    let timer = std.time.Timer.start()
+    for _i in 0..20 {
+        let _providers = kit.providers()
+    }
+    bench_lap("providers()", timer, 20)?
+    timer = std.time.Timer.start()
+    for _i in 0..50 {
+        let _catalog = kit.catalog(Provider.Mock)
+    }
+    bench_lap("catalog(mock)", timer, 50)?
+    let session = kit.session(OpenOptions { provider_name: "mock", cwd: "/tmp", access_name: "supervised", ..OpenOptions {} })?
+    timer = std.time.Timer.start()
+    for _i in 0..200 {
+        let outcome = session.submit("hello world", [], "reject", "", "", false, { r => PermissionResponse.allow() })?
+        let _text = outcome.result.final_text.clone()
+    }
+    bench_lap("session.run(hello world)", timer, 200)?
+    timer = std.time.Timer.start()
+    for _i in 0..20 {
+        let _skills = kit.skills("/tmp")
+    }
+    bench_lap("skills(cwd)", timer, 20)?
+    timer = std.time.Timer.start()
+    for _i in 0..100 {
+        let _hits = kit.search_skills("/tmp", "blood", "", 20)
+    }
+    bench_lap("searchSkills(blood)", timer, 100)?
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    let code = try { run_cli(args.clone())? } catch {
+        AgentKitError { code: err_code, message: err_message, provider: err_provider, capability: _ } => {
+            let who = if err_provider.is_empty() { "".clone() } else { " [$err_provider]".clone() }
+            let _ = try { std.sys.Stdio.write_out("agentkit: $err_code: $err_message$who\n")? } catch { std.sys.IoError { .. } => () }
+            1
+        },
+        std.sys.IoError { .. } => 1,
+        std.Malformed { .. } => 1,
+    }
+    code
+}
+
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Host } fails { AgentKitError, std.sys.IoError, std.Malformed } {
+    if args.is_empty() {
+        print_usage()?
+        return 2
+    }
+    let command = args.get_cloned(0) ?? ""
+    let rest: Vec<str> = if args.len() > 1 { args.slice(1, args.len()) } else { [] }
+    if command == "bench" {
+        return run_bench()?
+    }
+    if command == "doctor" {
+        let kit = Kit.new("")
+        for status in kit.providers() {
+            let state = if status.available { "available" } else { "missing" }
+            out("${Provider.name(status.provider)}: $state (${provider_binary(status.provider)})\n".clone())?
+        }
+        return 0
+    }
+    if command == "complete" {
+        if rest.is_empty() {
+            print_usage()?
+            return 2
+        }
+        let provider_name = rest.get_cloned(0) ?? ""
+        let provider = Provider.parse(provider_name.clone()) ?? fail AgentKitError.unknown_provider(provider_name.clone())
+        let prompt = rest.get_cloned(1) ?? ""
+        let kit = Kit.new("")
+        let result = kit.complete(provider, prompt.clone(), arg_flag(rest.clone(), "--model"), arg_flag(rest.clone(), "--cwd"))?
+        out("${result.text}\n".clone())?
+        return 0
+    }
+    if command == "skills" {
+        let cwd = arg_flag(rest.clone(), "--cwd")
+        let query = arg_flag(rest.clone(), "--search")
+        let kit = Kit.new("")
+        let skills = if query.is_empty() { kit.skills(cwd.clone()) } else { kit.search_skills(cwd.clone(), query.clone(), "", 20) }
+        for s in skills.clone() {
+            out("${s.name} — ${s.description} (${s.path})\n".clone())?
+        }
+        return 0
+    }
+    if command == "sessions" {
+        let provider_name = "".clone()
+        if !rest.is_empty() {
+            let first = rest.get_cloned(0) ?? "".clone()
+            if !first.starts_with("--".clone()) { provider_name = first.clone() }
+        }
+        let kit = Kit.new("".clone())
+        for summary in kit.list_sessions(provider_name.clone(), arg_flag(rest.clone(), "--cwd".clone())) {
+            out("${summary.session_id}  ${summary.title}  ${summary.updated_at}\n".clone())?
+        }
+        return 0
+    }
+    if command == "run" {
+        if rest.len() < 2 {
+            print_usage()?
+            return 2
+        }
+        let provider_name = rest.get_cloned(0) ?? ""
+        let prompt_text = rest.get_cloned(1) ?? ""
+        let store_path = arg_flag(rest.clone(), "--store")
+        let kit = Kit.new(store_path.clone())
+        let cwd_value = arg_flag(rest.clone(), "--cwd")
+        let cwd = if cwd_value.is_empty() { "." } else { cwd_value.clone() }
+        let session = kit.session(OpenOptions {
+            provider_name: provider_name.clone(),
+            cwd: cwd.clone(),
+            access_name: arg_flag(rest.clone(), "--access"),
+            mode_id: arg_flag(rest.clone(), "--mode"),
+            model: arg_flag(rest.clone(), "--model"),
+            thinking: "",
+            fast: false,
+            system_prompt: "",
+            title: "",
+            key: arg_flag(rest.clone(), "--key"),
+            skills_mode: "reference",
+        })?
+        // Expand $skill tokens against discovered skills, TS-style.
+        let prompt = Prompt.from_text(prompt_text.clone())
+        if !has_flag(rest.clone(), "--no-skills") {
+            let expanded = kit.expand_skills(cwd.clone(), session.provider, prompt.clone(), false)
+            prompt = expanded.prompt.clone()
+        }
+        let policy_flag = if has_flag(rest.clone(), "--allow") {
+            Policy.AllowAll
+        } else if has_flag(rest.clone(), "--deny") {
+            Policy.DenyAll
+        } else if !session.access_name.is_empty() {
+            session.policy_kind.clone()
+        } else {
+            Policy.Ask
+        }
+        session.policy_kind = policy_flag.clone()
+        let outcome = session.submit(prompt.text.clone(), [], "reject", "", "", false, { r => PermissionResponse.allow() })?
+        for event in outcome.events.clone() {
+            if event is .Timeline { item, .. } {
+                if item is .AssistantMessage { text, .. } {
+                    out(text.clone())?
+                }
+            }
+        }
+        out("\n".clone())?
+        if outcome.result.status == RunStatus.Failed {
+            out("\nagentkit: ${outcome.result.error}\n".clone())?
+            return 1
+        }
+        return 0
+    }
+    print_usage()?
+    2
+}

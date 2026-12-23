@@ -1,0 +1,41 @@
+namespace agentkit
+
+test "mock session submit idempotent and restore" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("agentkit-conf")?
+        let path = std.path.join(dir.path(), "store.jsonl")
+        defer std.test.TempDir.close_quiet(move dir)
+        let kit = Kit.new(path.clone())
+        let session = kit.session(OpenOptions { provider_name: "mock".clone(), cwd: "/tmp".clone(), key: "chat-42".clone(), ..OpenOptions {} })?
+        let outcome = session.submit("hello".clone(), [], "reject".clone(), "req-1".clone(), "".clone(), false, { r => PermissionResponse.allow() })?
+        assert outcome.result.final_text == "echo: hello"
+        assert outcome.result.status == RunStatus.Completed
+        let items_after_first = session.transcript.items.len()
+        assert items_after_first == 3
+        let again = session.submit("hello".clone(), [], "reject".clone(), "req-1".clone(), "".clone(), false, { r => PermissionResponse.allow() })?
+        assert again.result.final_text == "echo: hello"
+        assert session.transcript.items.len() == items_after_first
+        let restored = kit.restore("chat-42".clone(), OpenOptions {})?
+        assert restored.transcript.items.len() == items_after_first
+        assert restored.handle().session_id == session.handle().session_id
+    }
+}
+
+test "mock goal completes and tool permission policy" {
+    provide { std.sys.Host } {
+        let kit = Kit.new("".clone())
+        let session = kit.session(OpenOptions { provider_name: "mock".clone(), cwd: "/tmp".clone(), access_name: "plan".clone(), ..OpenOptions {} })?
+        session.set_goal("ship it".clone(), 0, false)?
+        let outcome = session.submit("work".clone(), [], "reject".clone(), "".clone(), "".clone(), false, { r => PermissionResponse.allow() })?
+        assert outcome.result.status == RunStatus.Completed
+        if session.goal is .Some(g) {
+            assert g.status == GoalStatus.Complete
+            assert g.rounds == 2
+        } else {
+            assert false
+        }
+        let denied = session.submit("go [tool]".clone(), [], "reject".clone(), "".clone(), "".clone(), false, { r => PermissionResponse.deny("no") })?
+        assert denied.result.status == RunStatus.Completed
+        std.sys.Stdio.write_out("".clone())?
+    }
+}

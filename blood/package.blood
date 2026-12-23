@@ -1,0 +1,5 @@
+Package {
+    name: "agentkit"
+    version: "0.2.0"
+    entry: "agentkit.main"
+}

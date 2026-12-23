@@ -1,0 +1,358 @@
+namespace agentkit
+
+// Port of `src/kit.ts` (AgentKit / createAgentKit), synchronous edition:
+// session/resume/restore, catalog + availability, complete, planUsage,
+// transcript paging, skills passthrough, and the MCP hub merge.
+
+pub struct ProviderStatus {
+    pub provider: Provider = Provider.Mock
+    pub label: str = ""
+    pub available: bool = false
+}
+
+pub struct OpenOptions {
+    pub provider_name: str = "mock"
+    pub cwd: str = ""
+    pub access_name: str = ""
+    pub mode_id: str = ""
+    pub model: str = ""
+    pub thinking: str = ""
+    pub fast: bool = false
+    pub system_prompt: str = ""
+    pub title: str = ""
+    pub key: str = ""
+    pub skills_mode: str = "reference"
+}
+
+pub struct Kit {
+    pub store_path: str = ""
+    pub hub: ToolHub = ToolHub {}
+    pub session_seq: u64 = 0
+    pub avail_names: Vec<str> = []
+    pub avail_flags: Vec<bool> = []
+    pub skills_cache: Vec<Skill> = []
+    pub skills_cache_cwd: str = ""
+    pub skills_cached: bool = false
+}
+
+pub fn Kit.new(store_path: str) -> Kit {
+    Kit { store_path: store_path.clone(), hub: ToolHub.new(), session_seq: 0 }
+}
+
+pub fn create_agentkit(store_path: str) -> Kit {
+    Kit.new(store_path.clone())
+}
+
+priv fn kit_next_id(mut kit: Kit, prefix: str) -> str needs { std.sys.Clock } {
+    kit.session_seq += 1
+    "$prefix-${std.sys.Clock.now()}-${kit.session_seq}".clone()
+}
+
+pub struct KitState {
+    pub kit: Kit = Kit {}
+}
+
+pub fn Kit.providers(mut kit: Kit) -> Vec<ProviderStatus> needs { std.sys.Process } {
+    let out: Vec<ProviderStatus> = []
+    for p in all_providers() {
+        let name = Provider.name(p)
+        let cached: Option<bool> = .None
+        let i: u64 = 0
+        while i < kit.avail_names.len() {
+            if (kit.avail_names.get_cloned(i) ?? "") == name {
+                cached = .Some(kit.avail_flags.get_cloned(i) ?? false)
+            }
+            i += 1
+        }
+        let available = match cached {
+            .Some(flag) => flag,
+            .None => {
+                let probed = provider_available(p)
+                kit.avail_names.push(name.clone())
+                kit.avail_flags.push(probed)
+                probed
+            },
+        }
+        out.push(ProviderStatus {
+            provider: p,
+            label: Provider.label(p),
+            available: available,
+        })
+    }
+    out
+}
+
+pub fn Kit.capabilities(kit: Kit, provider: Provider) -> Capabilities {
+    let _ = kit
+    if provider == Provider.Mock { mock_capabilities() } else { cli_capabilities(provider) }
+}
+
+pub fn Kit.catalog(kit: Kit, provider: Provider) -> ProviderCatalog needs { std.sys.Process, std.sys.Clock } {
+    let _ = kit
+    if provider == Provider.Codex {
+        return codex_catalog("".clone())
+    }
+    cli_catalog(provider)
+}
+
+priv fn resolve_open(provider: Provider, opts: OpenOptions) -> (str, Policy, str) {
+    let mode_id = opts.mode_id.clone()
+    let policy: Policy = Policy.Ask
+    if !opts.access_name.is_empty() {
+        if AccessLevel.parse(opts.access_name.clone()) is .Some(access) {
+            policy = policy_for_access(provider, access)
+            if mode_id.is_empty() {
+                mode_id = mode_for_access(provider, access) ?? ""
+            }
+        }
+    }
+    if mode_id.is_empty() {
+        mode_id = match provider {
+            Provider.Mock => "ask",
+            Provider.Antigravity => "auto",
+            Provider.Claude => "default",
+            Provider.Codex => "read-only",
+            Provider.OpenCode => "build",
+        }
+    }
+    (mode_id.clone(), policy.clone(), opts.access_name.clone())
+}
+
+/// Open a session. Provider string is validated eagerly
+/// (`UNKNOWN_PROVIDER`), and the access level maps to the native mode.
+pub fn Kit.session(mut kit: Kit, opts: OpenOptions) -> Session needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { AgentKitError } {
+    let provider = Provider.parse(opts.provider_name.clone()) ?? fail AgentKitError.unknown_provider(opts.provider_name.clone())
+    let (mode_id, policy, access_name) = resolve_open(provider, opts.clone())
+    let key = if opts.key.is_empty() { kit_next_id(mut kit, "sess") } else { opts.key.clone() }
+    let id = if provider == Provider.Mock { key.clone() } else { "" }
+    let session = Session {
+        provider: provider,
+        id: id.clone(),
+        cwd: opts.cwd.clone(),
+        mode_id: mode_id.clone(),
+        model: opts.model.clone(),
+        thinking: opts.thinking.clone(),
+        fast: opts.fast,
+        system_prompt: opts.system_prompt.clone(),
+        base_instructions: "",
+        access_name: access_name.clone(),
+        policy_kind: policy.clone(),
+        title: opts.title.clone(),
+        transcript: empty_transcript(),
+        inbox: [],
+        pending: [],
+        goal: .None,
+        running: false,
+        closed: false,
+        seq: 0,
+        used_tokens: 0,
+        store_path: kit.store_path.clone(),
+        store_key: if kit.store_path.is_empty() { "" } else { key.clone() },
+        skills_mode: opts.skills_mode.clone(),
+        hub_servers: kit.hub.enabled_configs(),
+        mcp_exclusive: kit.hub.exclusive,
+    }
+    session.transcript.mode_id = mode_id.clone()
+    session.transcript.model = opts.model.clone()
+    if !kit.store_path.is_empty() {
+        let store = Store.open(kit.store_path.clone())
+        if let_known_session(store.clone(), key.clone()) {
+            let stored = store.load_transcript(key.clone())
+            session.rehydrate(stored.clone())
+        }
+    }
+    session
+}
+
+priv fn let_known_session(store: Store, key: str) -> bool {
+    store.get_session(key.clone()) is .Some(_)
+}
+
+pub fn Kit.resume(mut kit: Kit, handle: PersistenceHandle, opts: OpenOptions) -> Session needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { AgentKitError } {
+    let provider = Provider.parse(handle.provider.clone()) ?? fail AgentKitError.unknown_provider(handle.provider.clone())
+    if provider != Provider.Mock && provider != Provider.Antigravity && provider != Provider.Codex && provider != Provider.OpenCode {
+        fail AgentKitError.unsupported(Provider.name(provider), "persistence", "one-shot CLI capsule cannot resume; start a new session")
+    }
+    if provider == Provider.Codex {
+        let existing = codex_goal_op(handle.session_id.clone(), handle.cwd.clone(), "get", "".clone(), 0, false)
+        if existing is .Ok(maybe) {
+            if maybe is .Some(g) && g.status == GoalStatus.Active {
+                let _paused = codex_goal_op(handle.session_id.clone(), handle.cwd.clone(), "pause", "".clone(), 0, false)
+            }
+        }
+    }
+    let merged = opts.clone()
+    merged.provider_name = Provider.name(provider)
+    merged.cwd = if opts.cwd.is_empty() { handle.cwd.clone() } else { opts.cwd.clone() }
+    let session = kit.session(merged)?
+    session.id = handle.session_id.clone()
+    session.transcript.session_id = handle.session_id.clone()
+    session
+}
+
+/// Restore by store key: native resume + saved transcript. Submissions a
+/// dead process left running come back interrupted (see Store.recover).
+pub fn Kit.restore(mut kit: Kit, key: str, opts: OpenOptions) -> Session needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { AgentKitError } {
+    if kit.store_path.is_empty() {
+        fail AgentKitError.invalid_input("restore needs a store path")
+    }
+    let store = Store.open(kit.store_path.clone())
+    let recovered = store.recover()
+    let stored = store.get_session(key.clone()) ?? fail AgentKitError.invalid_input("no stored session for key $key")
+    let merged = opts.clone()
+    merged.provider_name = stored.provider.clone()
+    if merged.cwd.is_empty() { merged.cwd = stored.cwd.clone() }
+    merged.key = key.clone()
+    let session = kit.session(merged.clone())?
+    session.id = stored.session_id.clone()
+    let transcript = store.load_transcript(key.clone())
+    session.rehydrate(transcript.clone())
+    let interrupted_any = false
+    for rec in recovered.clone() {
+        if rec.session_key == key { interrupted_any = true }
+    }
+    if interrupted_any {
+        session.apply(AgentEvent.TurnInterrupted { provider: session.provider, turn_id: "", submission_id: "", reason: "process exited mid-turn" })
+    }
+    session
+}
+
+pub fn Kit.transcript_page(kit: Kit, key: str, limit: u64, before: u64, has_before: bool) -> Transcript needs { std.sys.Fs, std.sys.Process } {
+    if kit.store_path.is_empty() { return empty_transcript() }
+    let store = Store.open(kit.store_path.clone())
+    page_transcript(store.load_transcript(key.clone()), limit, before, has_before)
+}
+
+pub fn Kit.stored_sessions(kit: Kit) -> Vec<StoredSession> needs { std.sys.Fs, std.sys.Process } {
+    if kit.store_path.is_empty() { return [] }
+    Store.open(kit.store_path.clone()).list_sessions()
+}
+
+pub fn Kit.submission(kit: Kit, id: str) -> Option<SubmissionRecord> needs { std.sys.Fs, std.sys.Process } {
+    if kit.store_path.is_empty() { return .None }
+    Store.open(kit.store_path.clone()).get_submission(id.clone())
+}
+
+pub fn Kit.list_sessions(kit: Kit, provider_name: str, cwd: str) -> Vec<SessionSummary> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let out: Vec<SessionSummary> = []
+    for rec in kit.stored_sessions() {
+        if !provider_name.is_empty() && rec.provider != provider_name { continue }
+        if !cwd.is_empty() && rec.cwd != cwd { continue }
+        if rec.session_id.is_empty() { continue }
+        out.push(SessionSummary {
+            provider: Provider.parse(rec.provider.clone()) ?? Provider.Mock,
+            session_id: rec.session_id.clone(),
+            cwd: rec.cwd.clone(),
+            title: rec.title.clone(),
+            updated_at: rec.updated_at.clone(),
+        })
+    }
+    if provider_name.is_empty() || provider_name == "codex" {
+        for native in codex_list_sessions(cwd.clone(), "".clone(), 50) {
+            if !cwd.is_empty() && native.cwd != cwd { continue }
+            let seen = false
+            for existing in out.clone() {
+                if existing.session_id == native.session_id { seen = true }
+            }
+            if !seen { out.push(native.clone()) }
+        }
+    }
+    if provider_name.is_empty() || provider_name == "opencode" {
+        for native in opencode_list_sessions(cwd.clone()) {
+            if !cwd.is_empty() && !native.cwd.is_empty() && native.cwd != cwd { continue }
+            let seen = false
+            for existing in out.clone() {
+                if existing.session_id == native.session_id { seen = true }
+            }
+            if !seen { out.push(native.clone()) }
+        }
+    }
+    out
+}
+
+pub fn Kit.archive(kit: Kit, handle: PersistenceHandle) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { AgentKitError } {
+    let provider = Provider.parse(handle.provider.clone()) ?? fail AgentKitError.unknown_provider(handle.provider.clone())
+    if provider == Provider.Codex {
+        match codex_archive(handle.session_id.clone(), handle.cwd.clone()) {
+            .Ok(_) => return (),
+            .Err(e) => fail AgentKitError { code: "UNKNOWN".clone(), message: e.clone(), provider: "codex".clone(), capability: "".clone() },
+        }
+    }
+    if provider == Provider.Mock {
+        if !kit.store_path.is_empty() {
+            let store = Store.open(kit.store_path.clone())
+            for rec in store.list_sessions() {
+                if rec.session_id == handle.session_id {
+                    let _d = try { store.delete_session(rec.key.clone())? } catch { std.sys.IoError { .. } => () }
+                }
+            }
+        }
+        return ()
+    }
+    fail AgentKitError.unsupported(Provider.name(provider), "archive", "")
+}
+
+pub fn Kit.plan_usage(kit: Kit, provider: Provider) -> PlanUsage needs { std.sys.Process, std.sys.Clock } fails { AgentKitError } {
+    let _ = kit
+    match provider {
+        Provider.Mock => mock_plan_usage(),
+        Provider.Codex => codex_plan_usage("".clone()),
+        Provider.Antigravity => antigravity_plan_usage(),
+        _ => fail AgentKitError.unsupported(Provider.name(provider), "planUsage", ""),
+    }
+}
+
+/// One-shot completion, no session left behind.
+pub fn Kit.complete(kit: Kit, provider: Provider, prompt: str, model: str, cwd: str) -> CompleteResult needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { AgentKitError } {
+    let _ = kit
+    if Provider.parse(Provider.name(provider)) is .None {
+        fail AgentKitError.unknown_provider(Provider.name(provider))
+    }
+    if !cli_capabilities(provider).complete {
+        fail AgentKitError.unsupported(Provider.name(provider), "complete", "")
+    }
+    if provider == Provider.Mock {
+        return mock_complete(prompt.clone(), model.clone())
+    }
+    if provider == Provider.Codex {
+        let stream_turn = codex_complete(prompt.clone(), model.clone(), cwd.clone())
+        if stream_turn.status != RunStatus.Completed {
+            fail AgentKitError { code: "UNKNOWN".clone(), message: stream_turn.error.clone(), provider: Provider.name(provider), capability: "".clone() }
+        }
+        return CompleteResult { text: stream_turn.final_text.clone(), usage: stream_turn.usage, model: model.clone() }
+    }
+    if provider == Provider.OpenCode {
+        let stream_turn = opencode_complete(prompt.clone(), model.clone(), cwd.clone())
+        if stream_turn.status != RunStatus.Completed {
+            fail AgentKitError { code: "UNKNOWN".clone(), message: stream_turn.error.clone(), provider: Provider.name(provider), capability: "".clone() }
+        }
+        return CompleteResult { text: stream_turn.final_text.clone(), usage: stream_turn.usage, model: model.clone() }
+    }
+    let turn = cli_run_turn(provider, cwd.clone(), model.clone(), "", "", false, "", "", false, prompt.clone())
+    if turn.status != RunStatus.Completed {
+        fail AgentKitError { code: "UNKNOWN", message: turn.error.clone(), provider: Provider.name(provider), capability: "" }
+    }
+    CompleteResult { text: turn.final_text.clone(), usage: turn.usage, model: model.clone() }
+}
+
+pub fn Kit.skills(mut kit: Kit, cwd: str) -> Vec<Skill> needs { std.sys.Env, std.sys.Fs } {
+    if kit.skills_cached && kit.skills_cache_cwd == cwd {
+        return kit.skills_cache.clone()
+    }
+    let found = discover_skills(cwd.clone(), !cwd.is_empty())
+    kit.skills_cache = found.clone()
+    kit.skills_cache_cwd = cwd.clone()
+    kit.skills_cached = true
+    found
+}
+
+pub fn Kit.search_skills(mut kit: Kit, cwd: str, query: str, native_to: str, limit: u64) -> Vec<Skill> needs { std.sys.Env, std.sys.Fs } {
+    let all = kit.skills(cwd.clone())
+    agentkit.search_skills(all, query.clone(), native_to.clone(), limit)
+}
+
+/// Expand `$skill` tokens in a prompt for a provider (Kit-level, like TS).
+pub fn Kit.expand_skills(mut kit: Kit, cwd: str, provider: Provider, prompt: Prompt, inline: bool) -> ExpandResult needs { std.sys.Env, std.sys.Fs } {
+    let all = kit.skills(cwd.clone())
+    expand_skill_prompt(prompt.clone(), provider, all, inline)
+}

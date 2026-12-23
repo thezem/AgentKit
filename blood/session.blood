@@ -1,0 +1,813 @@
+namespace agentkit
+
+// Port of `src/session.ts` (AgentSession), adapted to Blood's synchronous
+// turns: `run` executes the whole turn and returns its events; the TS
+// pending-permission promise becomes the `ask` handler parameter composed
+// with the session policy. Commit-before-show, the inbox (queue/steer/
+// reject), withdraw/reorder, goals, fork/compact/rewind guards, and the
+// capability gates keep their TS semantics.
+
+pub struct Session {
+    pub provider: Provider = Provider.Mock
+    pub id: str = ""
+    pub cwd: str = ""
+    pub mode_id: str = ""
+    pub model: str = ""
+    pub thinking: str = ""
+    pub fast: bool = false
+    pub system_prompt: str = ""
+    pub base_instructions: str = ""
+    pub access_name: str = ""
+    pub policy_kind: Policy = Policy.Ask
+    pub title: str = ""
+    pub transcript: Transcript = Transcript {}
+    pub inbox: Vec<InboxEntry> = []
+    pub pending: Vec<PermissionRequest> = []
+    pub goal: Option<Goal> = Option.None
+    pub running: bool = false
+    pub closed: bool = false
+    pub seq: u64 = 0
+    pub used_tokens: u64 = 0
+    pub store_path: str = ""
+    pub store_key: str = ""
+    pub skills_mode: str = "reference"
+    pub hub_servers: Vec<McpServerConfig> = []
+    pub mcp_exclusive: bool = false
+}
+
+pub fn Session.capabilities(s: Session) -> Capabilities {
+    if s.provider == Provider.Mock { mock_capabilities() } else { cli_capabilities(s.provider) }
+}
+
+pub fn Session.is_running(s: Session) -> bool {
+    s.running
+}
+
+priv fn next_id(mut s: Session, prefix: str) -> str needs { std.sys.Clock } {
+    s.seq += 1
+    let now = std.sys.Clock.now()
+    let out = prefix.clone()
+    out.push("-")
+    out.push("${now}".clone())
+    out.push("-")
+    out.push("${s.seq}".clone())
+    out.clone()
+}
+
+priv fn guard_capability(s: Session, capability: str) -> () fails { AgentKitError } {
+    let caps = s.capabilities()
+    let has = Capabilities.with_name(caps, capability.clone()) ?? false
+    if !has {
+        fail AgentKitError.unsupported(Provider.name(s.provider), capability.clone(), "")
+    }
+    ()
+}
+
+priv fn store_append(s: Session, item: TimelineItem) needs { std.sys.Fs , std.sys.Process } {
+    if s.store_path.is_empty() || s.store_key.is_empty() { return }
+    let store = Store.open(s.store_path.clone())
+    let _ = try { store.append_event(s.store_key.clone(), item.clone())? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn store_put_submission(s: Session, rec: SubmissionRecord) needs { std.sys.Fs, std.sys.Process } {
+    if s.store_path.is_empty() { return }
+    let store = Store.open(s.store_path.clone())
+    let _ = try { store.put_submission(rec.clone())? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn store_put_session(s: Session) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if s.store_path.is_empty() || s.store_key.is_empty() { return }
+    let store = Store.open(s.store_path.clone())
+    let rec = StoredSession {
+        key: s.store_key.clone(),
+        provider: Provider.name(s.provider),
+        session_id: s.id.clone(),
+        cwd: s.cwd.clone(),
+        title: s.title.clone(),
+        updated_at: now_iso(),
+        pid: std.sys.Process.pid().to_u64(),
+    }
+    let _ = try { store.put_session(rec.clone())? } catch { std.sys.IoError { .. } => () }
+}
+
+/// Apply one event to the transcript (and commit timeline items first).
+pub fn Session.apply(mut s: Session, event: AgentEvent) needs { std.sys.Fs, std.sys.Process } {
+    if event is .Timeline { item, .. } {
+        store_append(s.clone(), item.clone())
+    }
+    s.transcript = reduce_transcript(s.transcript.clone(), event.clone())
+    if event is .SessionStarted { session_id, .. } {
+        s.id = session_id.clone()
+    }
+    if event is .GoalUpdated { goal, .. } {
+        s.goal = goal.clone()
+    }
+    if event is .PermissionRequested { request, .. } {
+        s.pending.push(request.clone())
+    }
+    if event is .PermissionResolved { request_id, .. } {
+        let kept: Vec<PermissionRequest> = []
+        for r in s.pending.clone() {
+            if r.id != request_id { kept.push(r.clone()) }
+        }
+        s.pending = kept
+    }
+    if event is .InboxChanged { inbox, .. } {
+        s.inbox = inbox.clone()
+    }
+}
+
+pub struct SubmitOutcome {
+    pub result: RunResult = RunResult {}
+    pub events: Vec<AgentEvent> = []
+    pub submission_id: str = ""
+    pub queued: bool = false
+}
+
+priv fn step_goals(mut s: Session, turn_id: str) -> Vec<AgentEvent> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let events: Vec<AgentEvent> = []
+    if s.goal is .Some(g) && g.status == GoalStatus.Active {
+        let current = g.clone()
+        while current.status == GoalStatus.Active {
+            current = mock_step_goal(current.clone())
+            current.updated_at = now_iso()
+            let event = AgentEvent.GoalUpdated { provider: s.provider, goal: .Some(current.clone()), turn_id: turn_id.clone() }
+            s.apply(event.clone())
+            events.push(event.clone())
+        }
+    }
+    events
+}
+
+priv fn run_one_turn(
+    mut s: Session,
+    prompt: Prompt,
+    client_message_id: str,
+    structured_output: bool,
+    ask: PermissionRequest -> PermissionResponse,
+) -> SubmitOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let turn_id = next_id(mut s, "turn")
+    s.running = true
+    let all_events: Vec<AgentEvent> = []
+    if s.provider == Provider.Mock || s.provider == Provider.Claude || s.provider == Provider.Antigravity {
+        let started = AgentEvent.TurnStarted { provider: s.provider, turn_id: turn_id.clone() }
+        s.apply(started.clone())
+        all_events.push(started.clone())
+    }
+    let message_id = next_id(mut s, "msg")
+
+    let result_status = RunStatus.Completed
+    let final_text = ""
+    let error_text_out = ""
+    let usage = Usage {}
+
+    if s.provider == Provider.Mock {
+        let turn = mock_run_turn(
+            s.cwd.clone(),
+            s.mode_id.clone(),
+            prompt.text.clone(),
+            turn_id.clone(),
+            message_id.clone(),
+            client_message_id.clone(),
+            structured_output,
+            s.used_tokens,
+            s.policy_kind.clone(),
+            ask,
+        )
+        for event in turn.events.clone() {
+            s.apply(event.clone())
+            all_events.push(event.clone())
+        }
+        result_status = turn.status
+        final_text = turn.final_text.clone()
+        error_text_out = turn.error.clone()
+        usage = turn.usage
+        if turn.status == RunStatus.Completed {
+            s.used_tokens = turn.usage.context_window_used_tokens
+        }
+    } else if s.provider == Provider.Codex {
+        let cfg = CodexTurnConfig {
+            cwd: s.cwd.clone(),
+            mode_id: s.mode_id.clone(),
+            model: s.model.clone(),
+            thinking: s.thinking.clone(),
+            fast: s.fast,
+            system_prompt: s.system_prompt.clone(),
+            base_instructions: s.base_instructions.clone(),
+            thread_id: s.id.clone(),
+            ephemeral: false,
+            structured: structured_output && s.capabilities().structured_output,
+            client_message_id: client_message_id.clone(),
+            hub_servers: s.hub_servers.clone(),
+            mcp_exclusive: s.mcp_exclusive.clone(),
+        }
+        let turn = codex_execute_turn(cfg, prompt.clone(), message_id.clone(), s.policy_kind.clone(), ask)
+        if !turn.new_session_id.is_empty() && turn.new_session_id != s.id.clone() {
+            let sev = AgentEvent.SessionStarted { provider: s.provider, session_id: turn.new_session_id.clone() }
+            s.apply(sev.clone())
+            all_events.push(sev.clone())
+        }
+        for event in turn.events.clone() {
+            s.apply(event.clone())
+            all_events.push(event.clone())
+        }
+        result_status = turn.status
+        final_text = turn.final_text.clone()
+        error_text_out = turn.error.clone()
+        usage = turn.usage
+        if turn.status == RunStatus.Completed && turn.usage.context_window_used_tokens > 0 {
+            s.used_tokens = turn.usage.context_window_used_tokens
+        }
+    } else if s.provider == Provider.OpenCode {
+        let auto_all = s.policy_kind is .AllowAll
+        let turn = opencode_run_turn(prompt.clone(), s.cwd.clone(), s.mode_id.clone(), s.model.clone(), s.id.clone(), false, auto_all, turn_id.clone(), message_id.clone(), client_message_id.clone())
+        if !turn.new_session_id.is_empty() && turn.new_session_id != s.id.clone() {
+            let sev = AgentEvent.SessionStarted { provider: s.provider, session_id: turn.new_session_id.clone() }
+            s.apply(sev.clone())
+            all_events.push(sev.clone())
+        }
+        for event in turn.events.clone() {
+            s.apply(event.clone())
+            all_events.push(event.clone())
+        }
+        result_status = turn.status
+        final_text = turn.final_text.clone()
+        error_text_out = turn.error.clone()
+        usage = turn.usage
+        if turn.status == RunStatus.Completed && turn.usage.context_window_used_tokens > 0 {
+            s.used_tokens = turn.usage.context_window_used_tokens
+        }
+    } else {
+        // Attachments already ride in prompt.text as a tag (session layer);
+        // image_paths are accepted for capability parity on paper but the
+        // one-shot CLIs receive text only.
+        let user_item = TimelineItem.UserMessage { text: prompt.text.clone(), message_id: message_id.clone(), client_message_id: client_message_id.clone(), attachments: [] }
+        let user_event = AgentEvent.Timeline { provider: s.provider, item: user_item, turn_id: turn_id.clone(), timestamp: now_iso() }
+        s.apply(user_event.clone())
+        all_events.push(user_event.clone())
+        let turn = cli_run_turn(
+            s.provider,
+            s.cwd.clone(),
+            s.model.clone(),
+            s.mode_id.clone(),
+            s.thinking.clone(),
+            s.fast,
+            if s.provider == Provider.Claude { s.system_prompt.clone() } else { "" },
+            s.id.clone(),
+            structured_output && s.capabilities().structured_output,
+            prompt.text.clone(),
+        )
+        if !turn.new_session_id.is_empty() && s.id.is_empty() {
+            let started_ev = AgentEvent.SessionStarted { provider: s.provider, session_id: turn.new_session_id.clone() }
+            s.apply(started_ev.clone())
+            all_events.push(started_ev.clone())
+        }
+        if !turn.final_text.is_empty() {
+            let item = TimelineItem.AssistantMessage { text: turn.final_text.clone(), message_id: turn_id.clone() }
+            let ev = AgentEvent.Timeline { provider: s.provider, item: item, turn_id: turn_id.clone(), timestamp: now_iso() }
+            s.apply(ev.clone())
+            all_events.push(ev.clone())
+        }
+        result_status = turn.status
+        final_text = turn.final_text.clone()
+        error_text_out = turn.error.clone()
+        usage = turn.usage
+        match turn.status {
+            RunStatus.Completed => {
+                let ev = AgentEvent.TurnCompleted { provider: s.provider, turn_id: turn_id.clone(), usage: usage }
+                s.apply(ev.clone())
+                all_events.push(ev.clone())
+            },
+            RunStatus.Failed => {
+                let ev = AgentEvent.TurnFailed { provider: s.provider, turn_id: turn_id.clone(), error: turn.error.clone() }
+                s.apply(ev.clone())
+                all_events.push(ev.clone())
+                let err_item = TimelineItem.Error { message: turn.error.clone() }
+                let ev2 = AgentEvent.Timeline { provider: s.provider, item: err_item, turn_id: turn_id.clone(), timestamp: now_iso() }
+                s.apply(ev2.clone())
+                all_events.push(ev2.clone())
+            },
+            RunStatus.Canceled => {
+                let ev = AgentEvent.TurnCanceled { provider: s.provider, turn_id: turn_id.clone(), reason: "interrupted" }
+                s.apply(ev.clone())
+                all_events.push(ev.clone())
+            },
+        }
+    }
+
+    s.running = false
+    store_put_session(s.clone())
+
+    let goal_events: Vec<AgentEvent> = if result_status == RunStatus.Completed && s.provider == Provider.Mock { step_goals(mut s, turn_id.clone()) } else { [] }
+    for e in goal_events.clone() { all_events.push(e.clone()) }
+
+    SubmitOutcome {
+        result: RunResult {
+            session_id: s.id.clone(),
+            turn_id: turn_id.clone(),
+            status: result_status,
+            final_text: final_text.clone(),
+            error: error_text_out.clone(),
+            usage: usage,
+            timeline: s.transcript.items.clone(),
+            events: all_events.clone(),
+        },
+        events: all_events.clone(),
+        submission_id: "",
+        queued: false,
+    }
+}
+
+/// The one way in (TS `submit`): idle runs now, busy queues/steers/rejects,
+/// then the inbox drains in order. `when_busy` is "queue" | "steer" | "reject".
+pub fn Session.submit(
+    mut s: Session,
+    prompt_text: str,
+    attachments: Vec<AttachmentRef>,
+    when_busy: str,
+    request_id: str,
+    client_message_id: str,
+    structured_output: bool,
+    ask: PermissionRequest -> PermissionResponse,
+) -> SubmitOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { AgentKitError } {
+    if s.closed {
+        fail AgentKitError.session_closed(Provider.name(s.provider))
+    }
+    let submission_id = if request_id.is_empty() { next_id(mut s, "sub") } else { request_id.clone() }
+    // Idempotent: a known requestId returns its stored record outcome.
+    if !s.store_path.is_empty() {
+        let store = Store.open(s.store_path.clone())
+        if store.get_submission(submission_id.clone()) is .Some(existing) {
+            if existing.status == "running" || existing.status == "queued" {
+                return SubmitOutcome {
+                    result: RunResult { session_id: s.id.clone(), turn_id: existing.turn_id.clone(), status: RunStatus.Completed, final_text: existing.final_text.clone(), error: existing.error.clone(), ..RunResult {} },
+                    events: [],
+                    submission_id: submission_id.clone(),
+                    queued: existing.status == "queued",
+                }
+            }
+            if is_terminal_submission(existing.status.clone()) {
+                let status = match existing.status.clone() {
+                    "completed" => RunStatus.Completed,
+                    "failed" => RunStatus.Failed,
+                    _ => RunStatus.Canceled,
+                }
+                return SubmitOutcome {
+                    result: RunResult { session_id: s.id.clone(), turn_id: existing.turn_id.clone(), status: status, final_text: existing.final_text.clone(), error: existing.error.clone(), ..RunResult {} },
+                    events: [],
+                    submission_id: submission_id.clone(),
+                    queued: false,
+                }
+            }
+        }
+    }
+    let text = prompt_text.clone()
+    if !attachments.is_empty() {
+        text.push(attachments_tag(attachments.clone()))
+    }
+    if s.running {
+        match when_busy.clone() {
+            "reject" => fail AgentKitError.session_busy(Provider.name(s.provider)),
+            _ => {
+                s.inbox.push(InboxEntry { id: submission_id.clone(), text: text.clone(), when_busy: when_busy.clone(), at: now_iso() })
+                let ev = AgentEvent.InboxChanged { provider: s.provider, inbox: s.inbox.clone() }
+                s.apply(ev.clone())
+                return SubmitOutcome { result: RunResult {}, events: [ev.clone()], submission_id: submission_id.clone(), queued: true }
+            }
+        }
+    }
+    // Intent before the provider call, outcome after (durable store only).
+    store_put_submission(s.clone(), SubmissionRecord {
+        id: submission_id.clone(),
+        session_key: s.store_key.clone(),
+        provider: Provider.name(s.provider),
+        prompt: text.clone(),
+        status: "running",
+        error: "",
+        turn_id: "",
+        final_text: "",
+        created_at: now_iso(),
+        updated_at: now_iso(),
+        pid: std.sys.Process.pid().to_u64(),
+    })
+    let image_paths: Vec<str> = []
+    for att in attachments.clone() {
+        if att.mime_type.starts_with("image/".clone()) { image_paths.push(att.path.clone()) }
+    }
+    let prompt = Prompt { text: text.clone(), image_paths: image_paths.clone() }
+    let outcome = run_one_turn(mut s, prompt, client_message_id.clone(), structured_output, ask)
+    outcome.submission_id = submission_id.clone()
+    // Drain the inbox in order (each queued prompt runs a full turn).
+    while !s.inbox.is_empty() {
+        let next = s.inbox.get_cloned(0) ?? InboxEntry {}
+        s.inbox = s.inbox.slice(1, s.inbox.len())
+        let ev = AgentEvent.InboxChanged { provider: s.provider, inbox: s.inbox.clone() }
+        s.apply(ev.clone())
+        outcome.events.push(ev.clone())
+        let follow = run_one_turn(mut s, Prompt.from_text(next.text.clone()), "", false, ask)
+        for e in follow.events.clone() { outcome.events.push(e.clone()) }
+        outcome.result = follow.result.clone()
+    }
+    store_put_submission(s.clone(), SubmissionRecord {
+        id: submission_id.clone(),
+        session_key: s.store_key.clone(),
+        provider: Provider.name(s.provider),
+        prompt: text.clone(),
+        status: RunStatus.name(outcome.result.status),
+        error: outcome.result.error.clone(),
+        turn_id: outcome.result.turn_id.clone(),
+        final_text: outcome.result.final_text.clone(),
+        created_at: now_iso(),
+        updated_at: now_iso(),
+        pid: std.sys.Process.pid().to_u64(),
+    })
+    outcome
+}
+
+pub fn Session.run(
+    mut s: Session,
+    prompt_text: str,
+    ask: PermissionRequest -> PermissionResponse,
+) -> RunResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { AgentKitError } {
+    let outcome = s.submit(prompt_text.clone(), [], "reject", "", "", false, ask)?
+    outcome.result.clone()
+}
+
+/// Remove a queued prompt by id. Returns false when not queued.
+pub fn Session.withdraw(mut s: Session, id: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let kept: Vec<InboxEntry> = []
+    let found = false
+    for e in s.inbox.clone() {
+        if e.id == id { found = true } else { kept.push(e.clone()) }
+    }
+    if found {
+        s.inbox = kept
+        let ev = AgentEvent.InboxChanged { provider: s.provider, inbox: s.inbox.clone() }
+        s.apply(ev)
+    }
+    found
+}
+
+/// Reorder the queued prompts; ids not present are ignored, missing queued
+/// entries keep their relative order at the end. (TS inbox-reorder parity.)
+pub fn Session.reorder_inbox(mut s: Session, ids: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let reordered: Vec<InboxEntry> = []
+    for id in ids.clone() {
+        for e in s.inbox.clone() {
+            if e.id == id { reordered.push(e.clone()) }
+        }
+    }
+    for e in s.inbox.clone() {
+        let seen = false
+        for r in reordered.clone() {
+            if r.id == e.id { seen = true }
+        }
+        if !seen { reordered.push(e.clone()) }
+    }
+    s.inbox = reordered
+    let ev = AgentEvent.InboxChanged { provider: s.provider, inbox: s.inbox.clone() }
+    s.apply(ev)
+    true
+}
+
+pub fn Session.queued(s: Session) -> u64 {
+    s.inbox.len()
+}
+
+pub fn Session.respond(mut s: Session, request_id: str, response: PermissionResponse) -> () needs { std.sys.Fs, std.sys.Process } fails { AgentKitError } {
+    let found = false
+    for r in s.pending.clone() {
+        if r.id == request_id { found = true }
+    }
+    if !found {
+        fail AgentKitError.invalid_input("no pending permission $request_id")
+    }
+    let ev = AgentEvent.PermissionResolved { provider: s.provider, request_id: request_id.clone(), response: response.clone() }
+    s.apply(ev)
+    ()
+}
+
+pub fn Session.set_goal(mut s: Session, objective: str, token_budget: u64, has_budget: bool) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { AgentKitError } {
+    guard_capability(s.clone(), "goals")?
+    if s.provider == Provider.Codex && !s.id.is_empty() {
+        match codex_goal_op(s.id.clone(), s.cwd.clone(), "set", objective.clone(), token_budget, has_budget) {
+            .Ok(maybe) => {
+                s.apply(AgentEvent.GoalUpdated { provider: s.provider, goal: maybe.clone(), turn_id: "" })
+                return ()
+            },
+            .Err(e) => fail AgentKitError { code: "GOAL_PROTOCOL".clone(), message: e.clone(), provider: "codex".clone(), capability: "".clone() },
+        }
+    }
+    let goal = Goal {
+        objective: objective.clone(),
+        status: GoalStatus.Active,
+        reason: "",
+        rounds: 0,
+        tokens_used: 0,
+        token_budget: token_budget,
+        has_budget: has_budget,
+        updated_at: now_iso(),
+    }
+    s.apply(AgentEvent.GoalUpdated { provider: s.provider, goal: .Some(goal.clone()), turn_id: "" })
+    ()
+}
+
+pub fn Session.clear_goal(mut s: Session) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { AgentKitError } {
+    guard_capability(s.clone(), "goals")?
+    if s.provider == Provider.Codex && !s.id.is_empty() {
+        match codex_goal_op(s.id.clone(), s.cwd.clone(), "clear", "".clone(), 0, false) {
+            .Ok(_) => {
+                s.apply(AgentEvent.GoalUpdated { provider: s.provider, goal: .None, turn_id: "" })
+                return ()
+            },
+            .Err(e) => fail AgentKitError { code: "GOAL_PROTOCOL".clone(), message: e.clone(), provider: "codex".clone(), capability: "".clone() },
+        }
+    }
+    s.apply(AgentEvent.GoalUpdated { provider: s.provider, goal: .None, turn_id: "" })
+    ()
+}
+
+pub fn Session.pause_goal(mut s: Session) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { AgentKitError } {
+    guard_capability(s.clone(), "goalPause")?
+    if s.provider == Provider.Codex && !s.id.is_empty() {
+        match codex_goal_op(s.id.clone(), s.cwd.clone(), "pause", "".clone(), 0, false) {
+            .Ok(maybe) => {
+                s.apply(AgentEvent.GoalUpdated { provider: s.provider, goal: maybe.clone(), turn_id: "" })
+                return ()
+            },
+            .Err(e) => fail AgentKitError { code: "GOAL_PROTOCOL".clone(), message: e.clone(), provider: "codex".clone(), capability: "".clone() },
+        }
+    }
+    if s.goal is .Some(g) {
+        let paused = g.clone()
+        paused.status = GoalStatus.Paused
+        paused.updated_at = now_iso()
+        s.apply(AgentEvent.GoalUpdated { provider: s.provider, goal: .Some(paused), turn_id: "" })
+    }
+    ()
+}
+
+pub fn Session.resume_goal(mut s: Session) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { AgentKitError } {
+    guard_capability(s.clone(), "goalPause")?
+    if s.provider == Provider.Codex && !s.id.is_empty() {
+        match codex_goal_op(s.id.clone(), s.cwd.clone(), "resume", "".clone(), 0, false) {
+            .Ok(maybe) => {
+                s.apply(AgentEvent.GoalUpdated { provider: s.provider, goal: maybe.clone(), turn_id: "" })
+                return ()
+            },
+            .Err(e) => fail AgentKitError { code: "GOAL_PROTOCOL".clone(), message: e.clone(), provider: "codex".clone(), capability: "".clone() },
+        }
+    }
+    if s.goal is .Some(g) && g.status == GoalStatus.Paused {
+        let resumed = g.clone()
+        resumed.status = GoalStatus.Active
+        resumed.updated_at = now_iso()
+        s.apply(AgentEvent.GoalUpdated { provider: s.provider, goal: .Some(resumed), turn_id: "" })
+    }
+    ()
+}
+
+pub fn Session.get_goal(mut s: Session) -> Option<Goal> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if s.provider == Provider.Codex && !s.id.is_empty() {
+        match codex_goal_op(s.id.clone(), s.cwd.clone(), "get", "".clone(), 0, false) {
+            .Ok(maybe) => {
+                s.goal = maybe.clone()
+                return maybe.clone()
+            },
+            .Err(_) => return s.goal.clone(),
+        }
+    }
+    s.goal.clone()
+}
+
+pub fn Session.set_mode(mut s: Session, mode_id: str) -> () needs { std.sys.Fs, std.sys.Process } fails { AgentKitError } {
+    s.mode_id = mode_id.clone()
+    s.transcript.mode_id = mode_id.clone()
+    s.apply(AgentEvent.ModeChanged { provider: s.provider, mode_id: mode_id.clone() })
+    ()
+}
+
+pub fn Session.set_model(mut s: Session, model: str) -> () needs { std.sys.Fs, std.sys.Process } fails { AgentKitError } {
+    guard_capability(s.clone(), "modelSwitch")?
+    s.model = model.clone()
+    s.apply(AgentEvent.ModelChanged { provider: s.provider, model: model.clone() })
+    ()
+}
+
+pub fn Session.set_thinking(mut s: Session, thinking: str) -> () needs { std.sys.Fs, std.sys.Process } fails { AgentKitError } {
+    guard_capability(s.clone(), "thinkingSwitch")?
+    s.thinking = thinking.clone()
+    s.apply(AgentEvent.ThinkingChanged { provider: s.provider, thinking_option_id: thinking.clone() })
+    ()
+}
+
+pub fn Session.set_fast(mut s: Session, enabled: bool) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { AgentKitError } {
+    guard_capability(s.clone(), "fastMode")?
+    if s.provider == Provider.Codex && enabled {
+        let tier = codex_fast_tier_pub(s.model.clone(), s.cwd.clone())
+        if tier.is_empty() {
+            fail AgentKitError.invalid_input("codex model ${s.model} has no fast service tier")
+        }
+    }
+    s.fast = enabled
+    s.apply(AgentEvent.FastChanged { provider: s.provider, enabled: enabled })
+    ()
+}
+
+pub fn Session.set_access(mut s: Session, access: AccessLevel) -> () needs { std.sys.Fs, std.sys.Process } fails { AgentKitError } {
+    let mode = mode_for_access(s.provider, access) ?? ""
+    s.access_name = AccessLevel.name(access)
+    s.policy_kind = policy_for_access(s.provider, access)
+    if !mode.is_empty() {
+        s.set_mode(mode.clone())?
+    }
+    ()
+}
+
+pub fn Session.modes(s: Session) -> Vec<AgentMode> {
+    cli_modes(s.provider)
+}
+
+pub fn Session.commands(s: Session) -> Vec<SlashCommand> {
+    if s.provider == Provider.Mock { mock_commands() } else { [] }
+}
+
+pub fn Session.history(s: Session) -> Vec<TimelineItem> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    if s.provider == Provider.Codex && !s.id.is_empty() {
+        let native = codex_history(s.id.clone(), s.cwd.clone())
+        if !native.is_empty() { return native }
+    }
+    if s.provider == Provider.OpenCode && !s.id.is_empty() {
+        let native = opencode_history(s.id.clone(), s.cwd.clone())
+        if !native.is_empty() { return native }
+    }
+    s.transcript.items.clone()
+}
+
+pub fn Session.context_window(s: Session) -> ContextWindow {
+    if s.provider == Provider.Mock {
+        return ContextWindow { used_tokens: s.used_tokens, has_used: true, max_tokens: MOCK_WINDOW, has_max: true }
+    }
+    let u = s.transcript.usage
+    ContextWindow {
+        used_tokens: u.context_window_used_tokens,
+        has_used: s.transcript.has_usage && u.context_window_used_tokens > 0,
+        max_tokens: u.context_window_max_tokens,
+        has_max: u.context_window_max_tokens > 0,
+    }
+}
+
+pub fn Session.fork(mut s: Session, before_message_id: str) -> Session needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { AgentKitError } {
+    guard_capability(s.clone(), "fork")?
+    let items = s.transcript.items.clone()
+    if !before_message_id.is_empty() {
+        let idx: u64 = 0
+        let found = false
+        let at: u64 = 0
+        while idx < items.len() {
+            let item = items.get_cloned(idx) ?? TimelineItem.Error { message: "" }
+            if item is .UserMessage { message_id, .. } && message_id == before_message_id {
+                found = true
+                at = idx
+            }
+            idx += 1
+        }
+        if !found {
+            fail AgentKitError.invalid_input("message not found: $before_message_id")
+        }
+        if at == 0 {
+            fail AgentKitError.invalid_input("nothing before the first message to fork; open a new session instead")
+        }
+        items = items.slice(0, at)
+    }
+    let new_id = next_id(mut s, "fork")
+    if s.provider == Provider.Codex {
+        let user_text = "".clone()
+        if !before_message_id.is_empty() {
+            for item in s.transcript.items.clone() {
+                if item is .UserMessage { text, message_id, .. } && message_id == before_message_id {
+                    user_text = text.clone()
+                }
+            }
+        }
+        match codex_fork_id_by_text(s.id.clone(), s.cwd.clone(), s.mode_id.clone(), user_text.clone()) {
+            .Ok(native_id) => { new_id = native_id.clone() },
+            .Err(e) => fail AgentKitError { code: "UNKNOWN".clone(), message: e.clone(), provider: "codex".clone(), capability: "".clone() },
+        }
+    }
+    let forked = s.clone()
+    forked.id = new_id.clone()
+    forked.goal = .None
+    forked.inbox = []
+    forked.pending = []
+    forked.running = false
+    forked.transcript = empty_transcript()
+    forked.transcript.session_id = new_id.clone()
+    forked.transcript.items = items.clone()
+    forked.store_key = ""
+    forked
+}
+
+pub fn Session.compact(mut s: Session, instructions: str) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { AgentKitError } {
+    guard_capability(s.clone(), "compact")?
+    if s.provider == Provider.Codex {
+        let cfg = CodexTurnConfig { cwd: s.cwd.clone(), mode_id: s.mode_id.clone(), model: s.model.clone(), thinking: s.thinking.clone(), thread_id: s.id.clone(), ..CodexTurnConfig {} }
+        match codex_compact(s.id.clone(), s.cwd.clone(), s.mode_id.clone(), s.model.clone(), s.thinking.clone()) {
+            .Ok(_) => {
+                s.apply(AgentEvent.Timeline { provider: s.provider, item: TimelineItem.Compaction { status: "completed".clone() }, turn_id: "".clone(), timestamp: now_iso() })
+                return ()
+            },
+            .Err(e) => fail AgentKitError { code: "UNKNOWN".clone(), message: e.clone(), provider: "codex".clone(), capability: "".clone() },
+        }
+    }
+    let kept: Vec<TimelineItem> = []
+    for item in s.transcript.items.clone() {
+        if item is .UserMessage { .. } {
+            kept.push(item.clone())
+        }
+    }
+    let message = if instructions.is_empty() { "compacted" } else { "compacted: $instructions".clone() }
+    let items: Vec<TimelineItem> = [TimelineItem.Notice { level: "info", message: message.clone() }]
+    for item in kept.clone() { items.push(item.clone()) }
+    s.transcript.items = items.clone()
+    s.apply(AgentEvent.Timeline {
+        provider: s.provider,
+        item: TimelineItem.Compaction { status: "completed" },
+        turn_id: "",
+        timestamp: now_iso(),
+    })
+    ()
+}
+
+pub fn Session.rewind(mut s: Session, message_id: str, scope: str) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { AgentKitError } {
+    guard_capability(s.clone(), "rewindConversation")?
+    if scope == "files" {
+        guard_capability(s.clone(), "rewindFiles")?
+    }
+    let rewind_new_id = "".clone()
+    if s.provider == Provider.Codex {
+        let user_text = "".clone()
+        let found_text = false
+        for item in s.transcript.items.clone() {
+            if item is .UserMessage { text, message_id, .. } && message_id == message_id.clone() {
+                user_text = text.clone()
+                found_text = true
+            }
+        }
+        if !found_text {
+            fail AgentKitError.invalid_input("message not found: $message_id")
+        }
+        match codex_rewind_id(s.id.clone(), s.cwd.clone(), s.mode_id.clone(), user_text.clone()) {
+            .Ok(native_id) => { rewind_new_id = native_id.clone() },
+            .Err(e) => fail AgentKitError { code: "UNKNOWN".clone(), message: e.clone(), provider: "codex".clone(), capability: "".clone() },
+        }
+    }
+    let idx: u64 = 0
+    let at: Option<u64> = .None
+    while idx < s.transcript.items.len() {
+        let item = s.transcript.items.get_cloned(idx) ?? TimelineItem.Error { message: "" }
+        if item is .UserMessage { message_id: mid, .. } && mid == message_id {
+            at = .Some(idx)
+        }
+        idx += 1
+    }
+    if at is .Some(start) {
+        s.transcript.items = s.transcript.items.slice(0, start)
+    } else {
+        fail AgentKitError.invalid_input("message not found: $message_id")
+    }
+    if !rewind_new_id.is_empty() {
+        s.id = rewind_new_id.clone()
+        s.apply(AgentEvent.SessionStarted { provider: s.provider, session_id: rewind_new_id.clone() })
+    }
+    ()
+}
+
+pub fn Session.handle(s: Session) -> PersistenceHandle {
+    PersistenceHandle { provider: Provider.name(s.provider), session_id: s.id.clone(), cwd: s.cwd.clone() }
+}
+
+pub fn Session.close(mut s: Session) {
+    s.closed = true
+    s.running = false
+}
+
+pub fn Session.info(s: Session) -> RuntimeInfo {
+    RuntimeInfo {
+        provider: s.provider,
+        session_id: s.id.clone(),
+        model: s.model.clone(),
+        mode_id: s.mode_id.clone(),
+        thinking_option_id: s.thinking.clone(),
+        fast: s.fast,
+    }
+}
+
+pub fn Session.rehydrate(mut s: Session, transcript: Transcript) {
+    s.transcript = transcript.clone()
+    s.id = if transcript.session_id.is_empty() { s.id.clone() } else { transcript.session_id.clone() }
+    s.goal = transcript.goal.clone()
+    s.inbox = transcript.inbox.clone()
+    s.mode_id = if transcript.mode_id.is_empty() { s.mode_id.clone() } else { transcript.mode_id.clone() }
+    s.model = if transcript.model.is_empty() { s.model.clone() } else { transcript.model.clone() }
+}

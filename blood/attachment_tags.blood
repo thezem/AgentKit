@@ -1,0 +1,110 @@
+namespace agentkit
+
+// Port of `src/attachment-tags.ts`. Attachments ride in the prompt as one
+// trailing tag, so every provider (and its own history replay) keeps them.
+
+priv const NOTE: str = "Files the user attached to this message. Read them from path with your file tools; images may also be attached inline."
+
+priv fn esc(value: str) -> str {
+    value.replace("&", "&amp;").replace("\"", "&quot;").replace("<", "&lt;").replace(">", "&gt;").clone()
+}
+
+priv fn unesc(value: str) -> str {
+    value.replace("&quot;", "\"").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&").clone()
+}
+
+/// The tag appended to the text sent to the model (empty for no attachments).
+pub fn attachments_tag(refs: Vec<AttachmentRef>) -> str {
+    if refs.is_empty() { return "" }
+    let files: Vec<str> = []
+    for r in refs {
+        files.push("<file name=\"${esc(r.name.clone())}\" path=\"${esc(r.path.clone())}\" type=\"${esc(r.mime_type.clone())}\" size=\"${r.size}\"/>".clone())
+    }
+    "\n\n<attachments note=\"$NOTE\">\n${std.text.join(files.clone(), "\n")}\n</attachments>".clone()
+}
+
+pub struct SplitAttachments {
+    pub text: str = ""
+    pub attachments: Vec<AttachmentRef> = []
+}
+
+priv fn attr_of(tag: str, key: str) -> str {
+    let needle = "$key=\"".clone()
+    let start = find_from(tag.clone(), needle.clone(), 0)
+    if start < 0 { return "" }
+    let after = start.to_u64() + needle.len()
+    let end = find_from(tag.clone(), "\"", after)
+    if end < 0 { return "" }
+    tag[after..end.to_u64()].clone()
+}
+
+/// Split a sent message back into the text the user typed and its attachments.
+pub fn split_attachments(text: str) -> SplitAttachments {
+    let open = find_from(text.clone(), "<attachments", 0)
+    if open < 0 {
+        return SplitAttachments { text: text.clone(), attachments: [] }
+    }
+    let close = find_from(text.clone(), "</attachments>", open.to_u64())
+    if close < 0 {
+        return SplitAttachments { text: text.clone(), attachments: [] }
+    }
+    let rest = text[(close.to_u64() + "</attachments>".len())..].clone()
+    let image_suffix = " [image]"
+    while rest.trim().starts_with("[image]") {
+        let trimmed = rest.trim().clone()
+        rest = trimmed["[image]".len()..].clone()
+    }
+    if !rest.trim().is_empty() {
+        return SplitAttachments { text: text.clone(), attachments: [] }
+    }
+    let _ = image_suffix
+    let body_start_search = find_from(text.clone(), ">", open.to_u64())
+    if body_start_search < 0 {
+        return SplitAttachments { text: text.clone(), attachments: [] }
+    }
+    let body = text[(body_start_search.to_u64() + 1)..close.to_u64()].clone()
+    let attachments: Vec<AttachmentRef> = []
+    let pos: u64 = 0
+    while true {
+        let at = find_from(body.clone(), "<file ", pos)
+        if at < 0 { break }
+        let tag_end = find_from(body.clone(), "/>", at.to_u64())
+        if tag_end < 0 { break }
+        let tag = body[at.to_u64()..(tag_end.to_u64() + 2)].clone()
+        let size_text = attr_of(tag.clone(), "size")
+        let size = std.num.parse_u64(size_text.clone()) ?? 0
+        attachments.push(AttachmentRef {
+            name: unescape_attr2(attr_of(tag.clone(), "name")),
+            path: unescape_attr2(attr_of(tag.clone(), "path")),
+            mime_type: unescape_attr2(attr_of(tag.clone(), "type")),
+            size: size,
+        })
+        pos = tag_end.to_u64() + 2
+    }
+    // The tag block owns the whitespace before it (TS `\s*<attachments`).
+    let text_end = open.to_u64()
+    let bytes = std.bytes.of_str(text.clone())
+    while text_end > 0 {
+        let b = bytes.get_cloned(text_end - 1) ?? 0
+        if b == ' ' || b == '\n' || b == '\t' || b == '\r' {
+            text_end -= 1
+        } else {
+            break
+        }
+    }
+    SplitAttachments { text: text[0..text_end].clone(), attachments: attachments }
+}
+
+priv fn unescape_attr2(value: str) -> str {
+    unesc(value.clone()).clone()
+}
+
+test "attachment tags" {
+    let refs: Vec<AttachmentRef> = [AttachmentRef { name: "spec.pdf", path: "/tmp/spec.pdf", mime_type: "application/pdf", size: 48213 }]
+    let tagged = "read this${attachments_tag(refs)}".clone()
+    let split = split_attachments(tagged)
+    assert split.text == "read this"
+    assert split.attachments.len() == 1
+    assert (split.attachments.get_cloned(0) ?? AttachmentRef {}).size == 48213
+    assert split_attachments("plain").attachments.is_empty()
+}

@@ -1,0 +1,214 @@
+namespace agentkit
+
+// Port of `src/transcript.ts` + `capsules/shared/timeline.ts`.
+
+/// Merge streamed assistant/reasoning deltas into whole items; replace a
+/// tool call with the same callId instead of appending a copy.
+pub fn append_timeline(timeline: Vec<TimelineItem>, item: TimelineItem) -> Vec<TimelineItem> {
+    let out = timeline.clone()
+    if out.len() > 0 {
+        let last = out.get_cloned(out.len() - 1) ?? TimelineItem.Error { message: "" }
+        match (last.clone(), item.clone()) {
+            (TimelineItem.AssistantMessage { text: lt, message_id: lm }, TimelineItem.AssistantMessage { text: rt, message_id: rm }) => {
+                if lm == rm {
+                    out[out.len() - 1] = TimelineItem.AssistantMessage { text: "$lt$rt".clone(), message_id: lm.clone() }
+                    return out
+                }
+            },
+            (TimelineItem.Reasoning { text: lt }, TimelineItem.Reasoning { text: rt }) => {
+                out[out.len() - 1] = TimelineItem.Reasoning { text: "$lt$rt".clone() }
+                return out
+            },
+            (_, TimelineItem.ToolCall(call)) => {
+                let idx: u64 = 0
+                while idx < out.len() {
+                    let existing = out.get_cloned(idx) ?? TimelineItem.Error { message: "" }
+                    if existing is .ToolCall(tc) && tc.call_id == call.call_id {
+                        out[idx] = TimelineItem.ToolCall(call.clone())
+                        return out
+                    }
+                    idx += 1
+                }
+            },
+            _ => {}
+        }
+    }
+    out.push(item.clone())
+    out
+}
+
+pub struct Transcript {
+    pub session_id: str = ""
+    pub goal: Option<Goal> = Option.None
+    pub status: str = "idle"
+    pub active_turn_id: str = ""
+    pub items: Vec<TimelineItem> = []
+    pub pending_permissions: Vec<PermissionRequest> = []
+    pub usage: Usage = Usage {}
+    pub has_usage: bool = false
+    pub last_error: str = ""
+    pub mode_id: str = ""
+    pub model: str = ""
+    pub thinking_option_id: str = ""
+    pub fast: bool = false
+    pub inbox: Vec<InboxEntry> = []
+    pub plan_usage: Option<PlanUsage> = Option.None
+    pub items_offset: u64 = 0
+}
+
+pub fn empty_transcript() -> Transcript {
+    Transcript {}
+}
+
+/// A user message's trailing attachments tag becomes `attachments`.
+pub fn with_attachments(item: TimelineItem) -> TimelineItem {
+    if item is .UserMessage { text, message_id, client_message_id, .. } {
+        if !text.contains("<attachments") { return item.clone() }
+        let split = split_attachments(text.clone())
+        if split.attachments.is_empty() { return item.clone() }
+        return TimelineItem.UserMessage {
+            text: split.text.clone(),
+            message_id: message_id.clone(),
+            client_message_id: client_message_id.clone(),
+            attachments: split.attachments.clone(),
+        }
+    }
+    item.clone()
+}
+
+pub fn reduce_transcript(state: Transcript, event: AgentEvent) -> Transcript {
+    let s = state.clone()
+    match event {
+        AgentEvent.GoalUpdated { goal, .. } => {
+            s.goal = goal.clone()
+        },
+        AgentEvent.SessionStarted { session_id, .. } => {
+            s.session_id = session_id.clone()
+        },
+        AgentEvent.TurnStarted { turn_id, .. } => {
+            s.status = "running"
+            s.active_turn_id = turn_id.clone()
+            s.last_error = ""
+        },
+        AgentEvent.TurnCompleted { usage, .. } => {
+            s.status = "idle"
+            s.active_turn_id = ""
+            s.pending_permissions = []
+            s.usage = usage
+            s.has_usage = true
+        },
+        AgentEvent.TurnCanceled { .. } => {
+            s.status = "idle"
+            s.active_turn_id = ""
+            s.pending_permissions = []
+        },
+        AgentEvent.TurnFailed { error, .. } => {
+            s.status = "failed"
+            s.active_turn_id = ""
+            s.pending_permissions = []
+            s.last_error = error.clone()
+        },
+        AgentEvent.Timeline { item, .. } => {
+            s.items = append_timeline(s.items.clone(), with_attachments(item.clone()))
+        },
+        AgentEvent.PlanUsagePushed { usage, .. } => {
+            s.plan_usage = .Some(usage.clone())
+        },
+        AgentEvent.UsageChanged { usage, .. } => {
+            s.usage = usage
+            s.has_usage = true
+        },
+        AgentEvent.PermissionRequested { request, .. } => {
+            s.status = "waiting_permission"
+            s.pending_permissions.push(request.clone())
+        },
+        AgentEvent.PermissionResolved { request_id, .. } => {
+            let kept: Vec<PermissionRequest> = []
+            for r in s.pending_permissions.clone() {
+                if r.id != request_id { kept.push(r.clone()) }
+            }
+            let was_running = !s.active_turn_id.is_empty()
+            s.pending_permissions = kept
+            if s.pending_permissions.is_empty() && was_running {
+                s.status = "running"
+            }
+        },
+        AgentEvent.ModeChanged { mode_id, .. } => {
+            s.mode_id = mode_id.clone()
+        },
+        AgentEvent.ModelChanged { model, .. } => {
+            s.model = model.clone()
+        },
+        AgentEvent.ThinkingChanged { thinking_option_id, .. } => {
+            s.thinking_option_id = thinking_option_id.clone()
+        },
+        AgentEvent.FastChanged { enabled, .. } => {
+            s.fast = enabled
+        },
+        AgentEvent.InboxChanged { inbox, .. } => {
+            s.inbox = inbox.clone()
+        },
+        AgentEvent.TurnInterrupted { .. } => {
+            s.items = append_timeline(s.items.clone(), TimelineItem.Notice {
+                level: "warning",
+                message: "Interrupted: the process exited mid-turn. Everything above was saved; nothing was re-sent.",
+            })
+            s.status = "idle"
+            s.active_turn_id = ""
+            s.pending_permissions = []
+        },
+    }
+    s
+}
+
+/// The latest `limit` items before `before` (absolute index, default: end).
+pub fn page_transcript(transcript: Transcript, limit: u64, before: u64, has_before: bool) -> Transcript {
+    let offset = transcript.items_offset
+    let want_end = if has_before { before } else { offset + transcript.items.len() }
+    let end = want_end - offset
+    if want_end < offset { end = 0 }
+    if end > transcript.items.len() { end = transcript.items.len() }
+    let take = if limit == 0 { 100 } else { limit }
+    let start = if end > take { end - take } else { 0 }
+    let page_items: Vec<TimelineItem> = []
+    let i = start
+    while i < end {
+        page_items.push(transcript.items.get_cloned(i) ?? TimelineItem.Error { message: "" })
+        i += 1
+    }
+    let out = transcript.clone()
+    out.items = page_items
+    out.items_offset = offset + start
+    out
+}
+
+/// Put an older page in front of a partial transcript.
+pub fn prepend_page(transcript: Transcript, older: Transcript) -> Transcript {
+    let offset = transcript.items_offset
+    let keep_count = if offset > older.items_offset { offset - older.items_offset } else { 0 }
+    let kept: Vec<TimelineItem> = []
+    let i: u64 = 0
+    while i < keep_count && i < older.items.len() {
+        kept.push(older.items.get_cloned(i) ?? TimelineItem.Error { message: "" })
+        i += 1
+    }
+    let items = kept
+    for it in transcript.items.clone() { items.push(it.clone()) }
+    let out = transcript.clone()
+    out.items = items
+    out.items_offset = older.items_offset
+    out
+}
+
+test "transcript reducer" {
+    let s = empty_transcript()
+    s = reduce_transcript(s.clone(), AgentEvent.TurnStarted { provider: Provider.Mock, turn_id: "t1" })
+    assert s.status == "running"
+    s = reduce_transcript(s.clone(), AgentEvent.Timeline { provider: Provider.Mock, item: TimelineItem.AssistantMessage { text: "hel", message_id: "t1" }, turn_id: "t1", timestamp: "" })
+    s = reduce_transcript(s.clone(), AgentEvent.Timeline { provider: Provider.Mock, item: TimelineItem.AssistantMessage { text: "lo", message_id: "t1" }, turn_id: "t1", timestamp: "" })
+    assert s.items.len() == 1
+    s = reduce_transcript(s.clone(), AgentEvent.TurnCompleted { provider: Provider.Mock, turn_id: "t1", usage: Usage {} })
+    assert s.status == "idle"
+    let page = page_transcript(s.clone(), 0, 0, false)
+    assert page.items.len() == 1
+}

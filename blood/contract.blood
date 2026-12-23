@@ -1,0 +1,490 @@
+namespace agentkit
+
+/// The provider contract every capsule implements, ported from
+/// `capsules/shared/contract.ts`. A thread never changes provider.
+@derive(Copy, Eq)
+pub enum Provider {
+    Claude
+    Codex
+    OpenCode
+    Antigravity
+    Mock
+}
+
+pub fn Provider.name(p: Provider) -> str {
+    match p {
+        Provider.Claude => "claude",
+        Provider.Codex => "codex",
+        Provider.OpenCode => "opencode",
+        Provider.Antigravity => "antigravity",
+        Provider.Mock => "mock",
+    }
+}
+
+pub fn Provider.label(p: Provider) -> str {
+    match p {
+        Provider.Claude => "Claude Code",
+        Provider.Codex => "Codex",
+        Provider.OpenCode => "OpenCode",
+        Provider.Antigravity => "Antigravity",
+        Provider.Mock => "Mock",
+    }
+}
+
+pub fn Provider.parse(text: str) -> Option<Provider> {
+    match text {
+        "claude" => .Some(Provider.Claude),
+        "codex" => .Some(Provider.Codex),
+        "opencode" => .Some(Provider.OpenCode),
+        "antigravity" => .Some(Provider.Antigravity),
+        "mock" => .Some(Provider.Mock),
+        _ => .None,
+    }
+}
+
+pub fn all_providers() -> Vec<Provider> {
+    [Provider.Claude, Provider.Codex, Provider.OpenCode, Provider.Antigravity, Provider.Mock]
+}
+
+/// Every primitive AgentKit knows about. A provider sets true only for what
+/// it truly supports in this build (see PORTING.md for the gaps).
+@derive(Copy)
+pub struct Capabilities {
+    pub goals: bool = false
+    pub goal_pause: bool = false
+    pub goal_budget: bool = false
+    pub streaming: bool = false
+    pub reasoning_stream: bool = false
+    pub tool_detail: bool = false
+    pub permissions: bool = false
+    pub questions: bool = false
+    pub persistence: bool = false
+    pub session_listing: bool = false
+    pub history: bool = false
+    pub mode_switch: bool = false
+    pub model_switch: bool = false
+    pub thinking_switch: bool = false
+    pub fast_mode: bool = false
+    pub mcp_servers: bool = false
+    pub steer: bool = false
+    pub slash_commands: bool = false
+    pub images: bool = false
+    pub structured_output: bool = false
+    pub rewind_conversation: bool = false
+    pub rewind_files: bool = false
+    pub archive: bool = false
+    pub system_prompt: bool = false
+    pub fork: bool = false
+    pub compact: bool = false
+    pub plan_usage: bool = false
+    pub complete: bool = false
+    pub transcribe: bool = false
+}
+
+pub fn Capabilities.none() -> Capabilities {
+    Capabilities {}
+}
+
+pub fn Capabilities.with_name(caps: Capabilities, name: str) -> Option<bool> {
+    match name {
+        "goals" => .Some(caps.goals),
+        "goalPause" => .Some(caps.goal_pause),
+        "goalBudget" => .Some(caps.goal_budget),
+        "streaming" => .Some(caps.streaming),
+        "reasoningStream" => .Some(caps.reasoning_stream),
+        "toolDetail" => .Some(caps.tool_detail),
+        "permissions" => .Some(caps.permissions),
+        "questions" => .Some(caps.questions),
+        "persistence" => .Some(caps.persistence),
+        "sessionListing" => .Some(caps.session_listing),
+        "history" => .Some(caps.history),
+        "modeSwitch" => .Some(caps.mode_switch),
+        "modelSwitch" => .Some(caps.model_switch),
+        "thinkingSwitch" => .Some(caps.thinking_switch),
+        "fastMode" => .Some(caps.fast_mode),
+        "mcpServers" => .Some(caps.mcp_servers),
+        "steer" => .Some(caps.steer),
+        "slashCommands" => .Some(caps.slash_commands),
+        "images" => .Some(caps.images),
+        "structuredOutput" => .Some(caps.structured_output),
+        "rewindConversation" => .Some(caps.rewind_conversation),
+        "rewindFiles" => .Some(caps.rewind_files),
+        "archive" => .Some(caps.archive),
+        "systemPrompt" => .Some(caps.system_prompt),
+        "fork" => .Some(caps.fork),
+        "compact" => .Some(caps.compact),
+        "planUsage" => .Some(caps.plan_usage),
+        "complete" => .Some(caps.complete),
+        "transcribe" => .Some(caps.transcribe),
+        _ => .None,
+    }
+}
+
+@derive(Copy, Eq)
+pub enum McpTransportKind {
+    Stdio
+    Http
+    Sse
+}
+
+pub struct McpServerConfig {
+    pub name: str = ""
+    pub kind: McpTransportKind = McpTransportKind.Stdio
+    pub command: str = ""
+    pub args: Vec<str> = []
+    pub url: str = ""
+    pub enabled: bool = true
+    pub always_load: bool = false
+}
+
+pub struct AgentMode {
+    pub id: str = ""
+    pub label: str = ""
+    pub description: str = ""
+    pub unattended: bool = false
+}
+
+pub struct ThinkingOption {
+    pub id: str = ""
+    pub label: str = ""
+    pub description: str = ""
+    pub is_default: bool = false
+}
+
+pub struct AgentModel {
+    pub provider: Provider = Provider.Mock
+    pub id: str = ""
+    pub label: str = ""
+    pub is_default: bool = false
+    pub context_window_max_tokens: u64 = 0
+    pub source: str = ""
+    pub thinking_options: Vec<ThinkingOption> = []
+    pub default_thinking_option_id: str = ""
+    pub supports_fast_mode: bool = false
+    pub fast_mode_description: str = ""
+}
+
+pub struct ProviderCatalog {
+    pub models: Vec<AgentModel> = []
+    pub modes: Vec<AgentMode> = []
+    pub default_mode_id: str = ""
+}
+
+/// A prompt: text plus inline image file paths. (The TS union also had
+/// native `{ type: 'skill' }` blocks; here skills ride in the text as
+/// `<skill-invoked>` tags, which is what every capsule here consumes.)
+pub struct Prompt {
+    pub text: str = ""
+    pub image_paths: Vec<str> = []
+}
+
+pub fn Prompt.from_text(text: str) -> Prompt {
+    Prompt { text: text.clone(), image_paths: [] }
+}
+
+@derive(Copy, Eq)
+pub enum ToolStatus {
+    Running
+    Completed
+    Failed
+    Canceled
+}
+
+pub struct TodoItem {
+    pub text: str = ""
+    pub status: str = "pending"
+}
+
+/// `-1` exit code means "not reported" (the TS `null`).
+pub enum ToolDetail {
+    Shell { command: str, cwd: str, output: str, exit_code: i64 }
+    Read { file_path: str, content: str, offset: u64, limit: u64 }
+    Edit { file_path: str, old_string: str, new_string: str, unified_diff: str }
+    Write { file_path: str, content: str }
+    Search { query: str, kind: str, output: str, file_paths: Vec<str> }
+    Fetch { url: str, prompt: str, output: str }
+    Mcp { server: str, tool: str, input_json: str, output: str }
+    SubAgent { description: str, sub_agent_type: str, child_session_id: str, output: str }
+    Plan { text: str }
+    Todo { items: Vec<TodoItem> }
+    Unknown { input_json: str, output: str }
+}
+
+pub struct ToolCall {
+    pub call_id: str = ""
+    pub name: str = ""
+    pub status: ToolStatus = ToolStatus.Running
+    pub detail: ToolDetail = ToolDetail.Unknown { input_json: "", output: "" }
+    pub error: str = ""
+    pub input_chars: u64 = 0
+}
+
+pub struct AttachmentRef {
+    pub name: str = ""
+    pub path: str = ""
+    pub mime_type: str = ""
+    pub size: u64 = 0
+}
+
+pub enum TimelineItem {
+    UserMessage { text: str, message_id: str, client_message_id: str, attachments: Vec<AttachmentRef> }
+    AssistantMessage { text: str, message_id: str }
+    Reasoning { text: str }
+    ToolCall(ToolCall)
+    Todo { items: Vec<TodoItem> }
+    Compaction { status: str }
+    Error { message: str }
+    Notice { level: str, message: str }
+}
+
+@derive(Copy)
+pub struct Usage {
+    pub input_tokens: u64 = 0
+    pub cached_input_tokens: u64 = 0
+    pub output_tokens: u64 = 0
+    pub total_cost_usd: f64 = 0.0
+    pub context_window_max_tokens: u64 = 0
+    pub context_window_used_tokens: u64 = 0
+    pub turn_input_tokens: u64 = 0
+    pub turn_output_tokens: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum GoalStatus {
+    Active
+    Paused
+    Complete
+    Limited
+    Blocked
+}
+
+pub fn GoalStatus.name(s: GoalStatus) -> str {
+    match s {
+        GoalStatus.Active => "active",
+        GoalStatus.Paused => "paused",
+        GoalStatus.Complete => "complete",
+        GoalStatus.Limited => "limited",
+        GoalStatus.Blocked => "blocked",
+    }
+}
+
+pub struct Goal {
+    pub objective: str = ""
+    pub status: GoalStatus = GoalStatus.Active
+    pub reason: str = ""
+    pub rounds: u64 = 0
+    pub tokens_used: u64 = 0
+    pub token_budget: u64 = 0
+    pub has_budget: bool = false
+    pub updated_at: str = ""
+}
+
+pub struct QuestionOption {
+    pub label: str = ""
+    pub description: str = ""
+}
+
+pub struct Question {
+    pub id: str = ""
+    pub header: str = ""
+    pub question: str = ""
+    pub options: Vec<QuestionOption> = []
+    pub multi_select: bool = false
+    pub allow_other: bool = false
+}
+
+pub struct PermissionAction {
+    pub id: str = ""
+    pub label: str = ""
+    pub behavior: str = "allow"
+}
+
+@derive(Copy, Eq)
+pub enum PermissionKind {
+    Tool
+    Question
+    Plan
+    Other
+}
+
+pub fn PermissionKind.name(k: PermissionKind) -> str {
+    match k {
+        PermissionKind.Tool => "tool",
+        PermissionKind.Question => "question",
+        PermissionKind.Plan => "plan",
+        PermissionKind.Other => "other",
+    }
+}
+
+pub struct PermissionRequest {
+    pub id: str = ""
+    pub provider: Provider = Provider.Mock
+    pub kind: PermissionKind = PermissionKind.Tool
+    pub name: str = ""
+    pub title: str = ""
+    pub description: str = ""
+    pub detail: Option<ToolDetail> = Option.None
+    pub questions: Vec<Question> = []
+    pub actions: Vec<PermissionAction> = []
+}
+
+/// `behavior` is "allow" or "deny"; `answers` is a JSON object string for
+/// kind 'question' (e.g. `{"color":"red"}`).
+pub struct PermissionResponse {
+    pub behavior: str = "allow"
+    pub action_id: str = ""
+    pub message: str = ""
+    pub interrupt: bool = false
+    pub answers_json: str = ""
+}
+
+pub fn PermissionResponse.allow() -> PermissionResponse {
+    PermissionResponse { behavior: "allow", action_id: "", message: "", interrupt: false, answers_json: "" }
+}
+
+pub fn PermissionResponse.deny(message: str) -> PermissionResponse {
+    PermissionResponse { behavior: "deny", action_id: "", message: message.clone(), interrupt: false, answers_json: "" }
+}
+
+pub struct InboxEntry {
+    pub id: str = ""
+    pub text: str = ""
+    pub when_busy: str = "queue"
+    pub at: str = ""
+}
+
+pub struct UsageWindow {
+    pub id: str = ""
+    pub label: str = ""
+    pub used_percent: f64 = -1.0
+    pub resets_at: str = ""
+    pub window_minutes: u64 = 0
+    pub has_window_minutes: bool = false
+}
+
+pub struct PlanUsage {
+    pub provider: Provider = Provider.Mock
+    pub plan: str = ""
+    pub available: bool = false
+    pub windows: Vec<UsageWindow> = []
+}
+
+pub enum AgentEvent {
+    GoalUpdated { provider: Provider, goal: Option<Goal>, turn_id: str }
+    SessionStarted { provider: Provider, session_id: str }
+    TurnStarted { provider: Provider, turn_id: str }
+    TurnCompleted { provider: Provider, turn_id: str, usage: Usage }
+    TurnFailed { provider: Provider, turn_id: str, error: str }
+    TurnCanceled { provider: Provider, turn_id: str, reason: str }
+    Timeline { provider: Provider, item: TimelineItem, turn_id: str, timestamp: str }
+    UsageChanged { provider: Provider, usage: Usage, turn_id: str }
+    PermissionRequested { provider: Provider, request: PermissionRequest, turn_id: str }
+    PermissionResolved { provider: Provider, request_id: str, response: PermissionResponse }
+    ModeChanged { provider: Provider, mode_id: str }
+    ModelChanged { provider: Provider, model: str }
+    ThinkingChanged { provider: Provider, thinking_option_id: str }
+    FastChanged { provider: Provider, enabled: bool }
+    PlanUsagePushed { provider: Provider, usage: PlanUsage }
+    InboxChanged { provider: Provider, inbox: Vec<InboxEntry> }
+    TurnInterrupted { provider: Provider, turn_id: str, submission_id: str, reason: str }
+}
+
+pub fn is_terminal_event(event: AgentEvent) -> bool {
+    match event {
+        AgentEvent.TurnCompleted { .. } => true,
+        AgentEvent.TurnFailed { .. } => true,
+        AgentEvent.TurnCanceled { .. } => true,
+        _ => false,
+    }
+}
+
+pub struct SessionConfig {
+    pub cwd: str = ""
+    pub model: str = ""
+    pub mode_id: str = ""
+    pub thinking_option_id: str = ""
+    pub fast: bool = false
+    pub system_prompt: str = ""
+    pub base_instructions: str = ""
+    pub mcp_servers: Vec<McpServerConfig> = []
+    pub mcp_exclusive: bool = false
+    pub readable_dirs: Vec<str> = []
+    pub title: str = ""
+    pub persist: bool = true
+    pub seed_history_text: Vec<str> = []
+}
+
+@derive(std.Json, Eq)
+pub struct PersistenceHandle {
+    pub provider: str = ""
+    pub session_id: str = ""
+    pub cwd: str = ""
+}
+
+pub struct RuntimeInfo {
+    pub provider: Provider = Provider.Mock
+    pub session_id: str = ""
+    pub model: str = ""
+    pub mode_id: str = ""
+    pub thinking_option_id: str = ""
+    pub fast: bool = false
+}
+
+pub struct SlashCommand {
+    pub name: str = ""
+    pub description: str = ""
+    pub argument_hint: str = ""
+    pub kind: str = "command"
+}
+
+@derive(Copy, Eq)
+pub enum RunStatus {
+    Completed
+    Failed
+    Canceled
+}
+
+pub fn RunStatus.name(s: RunStatus) -> str {
+    match s {
+        RunStatus.Completed => "completed",
+        RunStatus.Failed => "failed",
+        RunStatus.Canceled => "canceled",
+    }
+}
+
+pub struct RunResult {
+    pub session_id: str = ""
+    pub turn_id: str = ""
+    pub status: RunStatus = RunStatus.Completed
+    pub final_text: str = ""
+    pub error: str = ""
+    pub usage: Usage = Usage {}
+    pub timeline: Vec<TimelineItem> = []
+    pub events: Vec<AgentEvent> = []
+}
+
+pub struct SessionSummary {
+    pub provider: Provider = Provider.Mock
+    pub session_id: str = ""
+    pub cwd: str = ""
+    pub title: str = ""
+    pub updated_at: str = ""
+}
+
+pub struct CompleteResult {
+    pub text: str = ""
+    pub usage: Usage = Usage {}
+    pub model: str = ""
+}
+
+@derive(Copy)
+pub struct ContextWindow {
+    pub used_tokens: u64 = 0
+    pub has_used: bool = false
+    pub max_tokens: u64 = 0
+    pub has_max: bool = false
+}
+
+pub fn now_iso() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}

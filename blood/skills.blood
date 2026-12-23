@@ -1,0 +1,473 @@
+namespace agentkit
+
+// Port of `src/skills.ts`: discovery across every agent's folders, deduped
+// into one list, plus `$skill` expansion. The TS merged providers' native
+// lists (Codex `skills/list`); the Blood CLI capsules have no such call, so
+// discovery is filesystem-only (documented in PORTING.md).
+
+pub struct SkillVariant {
+    pub path: str = ""
+    pub source: str = ""
+    pub scope: str = ""
+    pub same_content: bool = true
+}
+
+pub struct Skill {
+    pub name: str = ""
+    pub description: str = ""
+    pub path: str = ""
+    pub dir: str = ""
+    pub scope: str = ""
+    pub sources: Vec<str> = []
+    pub visible_to: Vec<str> = []
+    pub variants: Vec<SkillVariant> = []
+}
+
+pub struct FoundSkill {
+    pub name: str = ""
+    pub description: str = ""
+    pub path: str = ""
+    pub source: str = ""
+    pub scope: str = ""
+    pub visible_to: Vec<str> = []
+    pub hash: str = ""
+}
+
+pub struct SkillRoot {
+    pub dir: str = ""
+    pub source: str = ""
+    pub scope: str = ""
+    pub visible_to: Vec<str> = []
+    pub depth: u64 = 1
+}
+
+priv fn scope_rank(scope: str) -> u64 {
+    match scope {
+        "project" => 0,
+        "user" => 1,
+        "plugin" => 2,
+        _ => 3,
+    }
+}
+
+priv fn source_rank(source: str) -> u64 {
+    match source {
+        "agents" => 0,
+        "claude" => 1,
+        "codex" => 2,
+        "opencode" => 3,
+        "plugin" => 4,
+        _ => 5,
+    }
+}
+
+priv fn fnv_hash(text: str) -> str {
+    let bytes = std.bytes.of_str(text.clone())
+    let h: u64 = 1469598103934665603
+    for b in bytes {
+        h = h ^ b.to_u64()
+        h = h.wrapping_mul(1099511628211)
+    }
+    u64_string(h)
+}
+
+pub fn u64_string(n: u64) -> str {
+    let s = ""
+    std.text.push_u64(mut s, n)
+    s.clone()
+}
+
+priv fn home_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("HOME") ?? ""
+}
+
+/// Folders between cwd and the git root (or home), nearest first.
+priv fn project_dirs(cwd: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let dirs: Vec<str> = []
+    let home = home_dir()
+    let current = cwd.clone()
+    while current != home {
+        dirs.push(current.clone())
+        let git_marker = std.path.join(current.clone(), ".git")
+        let has_git = try { std.sys.Fs.exists(git_marker.clone())? } catch { std.sys.IoError { .. } => false }
+        if has_git { break }
+        let parent = std.path.parent(current.clone()) ?? ""
+        if parent.is_empty() || parent == current { break }
+        current = parent.clone()
+    }
+    dirs
+}
+
+priv fn plugin_skill_dirs(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let dirs: Vec<str> = []
+    let file = std.path.join(std.path.join(home.clone(), ".claude"), "plugins/installed_plugins.json")
+    let raw = try { std.sys.Fs.read_text(file.clone())? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    if raw.is_empty() { return dirs }
+    let pos: u64 = 0
+    while true {
+        let at = find_from(raw.clone(), "\"installPath\"", pos)
+        if at < 0 { break }
+        let colon = find_from(raw.clone(), ":", at.to_u64())
+        let quote = find_from(raw.clone(), "\"", colon.to_u64())
+        if colon < 0 || quote < 0 { break }
+        let start = quote.to_u64() + 1
+        let end = find_from(raw.clone(), "\"", start)
+        if end < 0 { break }
+        let install = raw[start..end.to_u64()].clone()
+        let skills_dir = std.path.join(install, "skills")
+        dirs.push(skills_dir.clone())
+        pos = end.to_u64() + 1
+    }
+    dirs
+}
+
+priv fn skill_roots(cwd: str, has_cwd: bool) -> Vec<SkillRoot> needs { std.sys.Env, std.sys.Fs } {
+    let roots: Vec<SkillRoot> = []
+    let home = home_dir()
+    if has_cwd {
+        for dir in project_dirs(cwd.clone()) {
+            roots.push(SkillRoot { dir: std.path.join(dir.clone(), ".agents/skills"), source: "agents", scope: "project", visible_to: ["codex", "opencode"], depth: 5 })
+            roots.push(SkillRoot { dir: std.path.join(dir.clone(), ".claude/skills"), source: "claude", scope: "project", visible_to: ["claude", "opencode"], depth: 1 })
+            roots.push(SkillRoot { dir: std.path.join(dir.clone(), ".codex/skills"), source: "codex", scope: "project", visible_to: ["codex", "opencode"], depth: 5 })
+            roots.push(SkillRoot { dir: std.path.join(dir.clone(), ".opencode/skill"), source: "opencode", scope: "project", visible_to: ["opencode"], depth: 5 })
+            roots.push(SkillRoot { dir: std.path.join(dir.clone(), ".opencode/skills"), source: "opencode", scope: "project", visible_to: ["opencode"], depth: 5 })
+        }
+    }
+    roots.push(SkillRoot { dir: std.path.join(home.clone(), ".agents/skills"), source: "agents", scope: "user", visible_to: ["codex", "opencode"], depth: 5 })
+    roots.push(SkillRoot { dir: std.path.join(home.clone(), ".claude/skills"), source: "claude", scope: "user", visible_to: ["claude", "opencode"], depth: 1 })
+    roots.push(SkillRoot { dir: std.path.join(home.clone(), ".codex/skills"), source: "codex", scope: "user", visible_to: ["codex", "opencode"], depth: 5 })
+    roots.push(SkillRoot { dir: std.path.join(home.clone(), ".config/opencode/skill"), source: "opencode", scope: "user", visible_to: ["opencode"], depth: 5 })
+    roots.push(SkillRoot { dir: std.path.join(home.clone(), ".config/opencode/skills"), source: "opencode", scope: "user", visible_to: ["opencode"], depth: 5 })
+    for dir in plugin_skill_dirs(home.clone()) {
+        roots.push(SkillRoot { dir: dir.clone(), source: "plugin", scope: "plugin", visible_to: ["claude"], depth: 1 })
+    }
+    roots
+}
+
+/// Just enough YAML for `name` / `description`.
+pub fn parse_frontmatter(raw: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    if !raw.starts_with("---\n") && !raw.starts_with("---\r\n") { return out }
+    let after = raw[4..].clone()
+    let end = find_from(after.clone(), "\n---", 0)
+    if end < 0 { return out }
+    let block = after[0..end.to_u64()].clone()
+    let lines = block.split("\n")
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines.get_cloned(i) ?? ""
+        i += 1
+        let colon = find_from(line.clone(), ":", 0)
+        if colon < 0 { continue }
+        let key = line[0..colon.to_u64()].trim().clone()
+        if key.is_empty() { continue }
+        let value = line[(colon.to_u64() + 1)..].trim().clone()
+        if value == ">" || value == "|" || value == ">+" || value == ">-" || value == "|+" || value == "|-" {
+            let folded = value.starts_with(">")
+            let parts: Vec<str> = []
+            while i < lines.len() {
+                let next = lines.get_cloned(i) ?? ""
+                if next.is_empty() || next.starts_with(" ") || next.starts_with("\t") {
+                    parts.push(next.trim().clone())
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            if folded {
+                value = std.text.join(parts.clone(), " ").clone()
+            } else {
+                value = std.text.join(parts.clone(), "\n").clone()
+            }
+        } else if value.len() >= 2 && ((value.starts_with("\"") && value.ends_with("\"")) || (value.starts_with("'") && value.ends_with("'"))) {
+            value = value[1..(value.len() - 1)].clone()
+        }
+        out.insert(key.clone(), value.trim().clone())
+    }
+    out
+}
+
+priv fn read_skill(file: str, fallback_name: str) -> Option<FoundSkill> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(file.clone())? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    if raw.is_empty() { return .None }
+    let front = parse_frontmatter(raw.clone())
+    let name = ((front.lookup("name") ?? "").trim()).clone()
+    let description = ((front.lookup("description") ?? "").trim()).clone()
+    let normalized = raw.replace("\r\n", "\n").trim().clone()
+    .Some(FoundSkill {
+        name: if name.is_empty() { fallback_name.clone() } else { name.clone() },
+        description: description,
+        path: file.clone(),
+        source: "",
+        scope: "",
+        visible_to: [],
+        hash: fnv_hash(normalized),
+    })
+}
+
+priv fn scan_root(root: SkillRoot, out: Vec<FoundSkill>) -> Vec<FoundSkill> needs { std.sys.Fs } {
+    let current = out.clone()
+    let stack: Vec<(str, u64)> = []
+    stack.push((root.dir.clone(), 1))
+    while stack.len() > 0 {
+        let top = stack.pop() ?? ("", 0)
+        let dir = top.0.clone()
+        let level = top.1
+        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir.clone())? } catch { std.sys.IoError { .. } => [] }
+        for entry in entries {
+            if entry.name.starts_with(".") && entry.name != ".system" { continue }
+            if entry.kind != std.sys.FileKind.Dir && entry.kind != std.sys.FileKind.Symlink { continue }
+            let child = std.path.join(dir.clone(), entry.name.clone())
+            let skill_file = std.path.join(child.clone(), "SKILL.md")
+            let exists = try { std.sys.Fs.exists(skill_file.clone())? } catch { std.sys.IoError { .. } => false }
+            if exists {
+                if read_skill(skill_file.clone(), entry.name.clone()) is .Some(found0) {
+                    let found = found0.clone()
+                    found.source = root.source.clone()
+                    found.scope = root.scope.clone()
+                    found.visible_to = root.visible_to.clone()
+                    current.push(found)
+                }
+            }
+            if level < root.depth {
+                stack.push((child.clone(), level + 1))
+            }
+        }
+    }
+    current
+}
+
+pub fn discover_skills(cwd: str, has_cwd: bool) -> Vec<Skill> needs { std.sys.Env, std.sys.Fs } {
+    let found: Vec<FoundSkill> = []
+    for root in skill_roots(cwd.clone(), has_cwd) {
+        found = scan_root(root.clone(), found.clone())
+    }
+    let order: Vec<str> = []
+    for f in found.clone() {
+        if !order.contains(f.name.clone()) { order.push(f.name.clone()) }
+    }
+    let skills: Vec<Skill> = []
+    for name in order {
+        let copies: Vec<FoundSkill> = []
+        for f in found.clone() {
+            if f.name == name { copies.push(f.clone()) }
+        }
+        let sorted = copies.clone()
+        sorted.sort_by { a, b =>
+            if scope_rank(a.scope.clone()) != scope_rank(b.scope.clone()) {
+                if scope_rank(a.scope.clone()) < scope_rank(b.scope.clone()) { Ordering.Less } else { Ordering.Greater }
+            } else if source_rank(a.source.clone()) != source_rank(b.source.clone()) {
+                if source_rank(a.source.clone()) < source_rank(b.source.clone()) { Ordering.Less } else { Ordering.Greater }
+            } else {
+                Ordering.Equal
+            }
+        }
+        let winner = sorted.get_cloned(0) ?? FoundSkill {}
+        let description = winner.description.clone()
+        if description.is_empty() {
+            for c in sorted.clone() {
+                if !c.description.is_empty() { description = c.description.clone() }
+            }
+        }
+        let sources: Vec<str> = []
+        let visible: Vec<str> = []
+        for c in sorted.clone() {
+            if !sources.contains(c.source.clone()) { sources.push(c.source.clone()) }
+            for v in c.visible_to.clone() {
+                if !visible.contains(v.clone()) { visible.push(v.clone()) }
+            }
+        }
+        let variants: Vec<SkillVariant> = []
+        let i: u64 = 1
+        while i < sorted.len() {
+            let c = sorted.get_cloned(i) ?? FoundSkill {}
+            variants.push(SkillVariant { path: c.path.clone(), source: c.source.clone(), scope: c.scope.clone(), same_content: c.hash == winner.hash })
+            i += 1
+        }
+        skills.push(Skill {
+            name: winner.name.clone(),
+            description: description.clone(),
+            path: winner.path.clone(),
+            dir: std.path.parent(winner.path.clone()) ?? "",
+            scope: winner.scope.clone(),
+            sources: sources.clone(),
+            visible_to: visible.clone(),
+            variants: variants.clone(),
+        })
+    }
+    skills.sort_by { a, b => a.name.cmp(b.name.clone()) }
+    skills
+}
+
+priv fn fuzzy_match(text: str, q: str) -> bool {
+    let tb = std.bytes.of_str(text.clone())
+    let qb = std.bytes.of_str(q.clone())
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < tb.len() && j < qb.len() {
+        if (tb.get_cloned(i) ?? 0) == (qb.get_cloned(j) ?? 0) { j += 1 }
+        i += 1
+    }
+    j == qb.len()
+}
+
+priv fn word_boundary_bonus(name: str, q: str) -> i64 {
+    let parts = name.split("-")
+    let idx: u64 = 0
+    for part in parts {
+        if part.starts_with(q.clone()) && idx > 0 { return idx.to_i64() }
+        idx += 1
+    }
+    let parts2 = name.split("_")
+    let idx2: u64 = 0
+    for part in parts2 {
+        if part.starts_with(q.clone()) && idx2 > 0 { return idx2.to_i64() }
+        idx2 += 1
+    }
+    -1
+}
+
+/// Rank: exact (0), prefix (1), word-boundary (2), substring (3), fuzzy
+/// (20), then description hits. -1 = no match. Lower is better.
+pub fn score_skill(skill_name: str, description: str, raw_query: str) -> i64 {
+    let q = raw_query.trim().clone()
+    if q.starts_with("/") || q.starts_with("$") {
+        q = q[1..].clone()
+    }
+    let q = lower_ascii(q.clone())
+    if q.is_empty() { return 50 }
+    let name = lower_ascii(skill_name.clone())
+    let desc = lower_ascii(description.clone())
+    if name == q { return 0 }
+    if name.starts_with(q.clone()) { return 1000 + name.len().to_i64() }
+    let boundary = word_boundary_bonus(name.clone(), q.clone())
+    if boundary > 0 { return 2000 + boundary * 100 }
+    let at = find_from(name.clone(), q.clone(), 0)
+    if at >= 0 { return 3000 + at }
+    let words = q.split(" ")
+    let multi: Vec<str> = []
+    for w in words {
+        if !w.is_empty() { multi.push(w.clone()) }
+    }
+    if multi.len() > 1 {
+        let all = true
+        let missed: i64 = 0
+        for w in multi.clone() {
+            if name.contains(w.clone()) {
+            } else if desc.contains(w.clone()) {
+                missed += 1
+            } else {
+                all = false
+            }
+        }
+        if all { return 10000 + missed }
+    }
+    if fuzzy_match(name.clone(), q.clone()) { return 20000 + name.len().to_i64() }
+    if desc.contains(q.clone()) { return 40000 }
+    -1
+}
+
+pub fn search_skills(skills: Vec<Skill>, query: str, native_to: str, limit: u64) -> Vec<Skill> {
+    let scored: Vec<(i64, Skill)> = []
+    for s in skills.clone() {
+        if !native_to.is_empty() && !s.visible_to.contains(native_to.clone()) { continue }
+        let score = score_skill(s.name.clone(), s.description.clone(), query.clone())
+        if score >= 0 { scored.push((score, s.clone())) }
+    }
+    scored.sort_by { a, b =>
+        if a.0 != b.0 {
+            if a.0 < b.0 { Ordering.Less } else { Ordering.Greater }
+        } else {
+            a.1.name.cmp(b.1.name.clone())
+        }
+    }
+    let take = if limit == 0 { 20 } else { limit }
+    let out: Vec<Skill> = []
+    let i: u64 = 0
+    while i < scored.len() && out.len() < take {
+        let pair = scored.get_cloned(i) ?? (0, Skill {})
+        out.push(pair.1.clone())
+        i += 1
+    }
+    out
+}
+
+pub fn read_skill_body(file: str) -> str needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text(file.clone())? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    if !raw.starts_with("---\n") && !raw.starts_with("---\r\n") { return raw.clone() }
+    let after = raw[4..].clone()
+    let end = find_from(after.clone(), "\n---", 0)
+    if end < 0 { return raw.clone() }
+    let rest = after[(end.to_u64() + 4)..].clone()
+    if rest.starts_with("\n") { rest = rest[1..].clone() }
+    rest.clone()
+}
+
+pub struct ExpandResult {
+    pub prompt: Prompt = Prompt {}
+    pub invoked: Vec<Skill> = []
+}
+
+/// Replace each `$name` that is a known skill, in place. For Codex a skill
+/// the CLI loads natively keeps `$name` in the text and is not expanded
+/// (the Blood codex capsule is one-shot exec, so a native item cannot ride
+/// along; the tag form is used instead — see PORTING.md).
+pub fn expand_skill_prompt(prompt: Prompt, provider: Provider, skills: Vec<Skill>, inline: bool) -> ExpandResult needs { std.sys.Fs } {
+    let known: Vec<str> = []
+    for s in skills.clone() { known.push(s.name.clone()) }
+    let tokens = find_skill_tokens(prompt.text.clone(), known.clone())
+    if tokens.is_empty() {
+        return ExpandResult { prompt: prompt.clone(), invoked: [] }
+    }
+    let invoked: Vec<Skill> = []
+    for t in tokens.clone() {
+        let already = false
+        for s in skills.clone() {
+            if s.name == t.name { already = true }
+        }
+        let seen_before = {
+            let seen = false
+            for s in invoked.clone() {
+                if s.name == t.name { seen = true }
+            }
+            seen
+        }
+        if already && !seen_before {
+            for s in skills.clone() {
+                if s.name == t.name { invoked.push(s.clone()) }
+            }
+        }
+    }
+    let text = prompt.text.clone()
+    let expanded = replace_skill_tokens(text, tokens.clone(), { t =>
+        let skill = find_skill_by_name(skills.clone(), t.name.clone()) ?? Skill {}
+        if inline {
+            skill_tag(skill.name.clone(), skill.path.clone(), .Some(read_skill_body(skill.path.clone())))
+        } else {
+            skill_tag(skill.name.clone(), skill.path.clone(), .None)
+        }
+    })
+    let _ = provider
+    ExpandResult {
+        prompt: Prompt { text: expanded.clone(), image_paths: prompt.image_paths.clone() },
+        invoked: invoked.clone(),
+    }
+}
+
+pub fn find_skill_by_name(skills: Vec<Skill>, name: str) -> Option<Skill> {
+    for s in skills.clone() {
+        if s.name == name { return .Some(s.clone()) }
+    }
+    .None
+}
+
+test "frontmatter and scoring" {
+    let front = parse_frontmatter("---\nname: blood\ndescription: Write Blood code\n---\nbody")
+    assert front.lookup("name") == .Some("blood")
+    assert front.lookup("description") == .Some("Write Blood code")
+    assert score_skill("blood", "x", "blood") == 0
+    assert score_skill("blood-tools", "x", "blood") >= 1000
+    assert score_skill("blood-tools", "x", "tools") >= 2000
+    assert score_skill("zzz", "about capsules", "capsule") == 40000
+    assert score_skill("zzz", "nothing", "qqqq") == -1
+}
